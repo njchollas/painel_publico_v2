@@ -1,6 +1,7 @@
 from pathlib import Path
 from datetime import date
 import json
+from logging import getLogger
 from queue import Empty
 from threading import Lock
 from unicodedata import combining, normalize
@@ -13,7 +14,6 @@ from requests import RequestException as ErroDeConsulta
 
 from src.painel_fiscal_siconfi.fluxos.fiscal.fluxo import calcular_indicadores
 from src.painel_fiscal_siconfi.conciliacao import comparar_publicados
-from src.painel_fiscal_siconfi.coleta_web import ColetaWeb
 from src.painel_fiscal_siconfi.planilha import gerar_planilha, gerar_planilha_comparativa
 from src.painel_fiscal_siconfi.siconfi import PILOTO, listar_municipios_rs
 from src.painel_fiscal_siconfi.visualizacao import exibir_evolucao, exibir_limites, moeda, percentual, relacao_mensal
@@ -92,7 +92,7 @@ def trava_coleta():
     return Lock()
 
 
-def coletar_na_sessao(cadastro):
+def coletar_na_sessao(cadastro, iniciar_coleta):
     ativa = tela.session_state.get("coleta_web") is not None
     with tela.expander("Baixar dados pelo Siconfi", expanded=True):
         with tela.form("consulta_siconfi"):
@@ -117,7 +117,7 @@ def coletar_na_sessao(cadastro):
         fim = pd.Period(data, freq="M")
         meses = pd.period_range(end=fim, periods=quantidade, freq="M")
         try:
-            coleta = ColetaWeb({codigo: cadastro[codigo] for codigo in cidades}, meses, trava)
+            coleta = iniciar_coleta({codigo: cadastro[codigo] for codigo in cidades}, meses, trava)
             coleta.trabalho.start()
         except RuntimeError:
             trava.release()
@@ -361,12 +361,19 @@ def exibir_painel():
             acompanhar_coleta()
             return
         try:
+            from src.painel_fiscal_siconfi.coleta_web import ColetaWeb
+        except ImportError:
+            getLogger(__name__).exception("Falha ao carregar a coleta web do Siconfi.")
+            tela.error("A atualização pelo Siconfi está indisponível. Publique painel.py, coleta_web.py e "
+                       "siconfi.py juntos, a partir da mesma revisão do projeto.")
+            return
+        try:
             cadastro = consultar_cadastro()
         except (ErroDeConsulta, ValueError):
             tela.warning("O cadastro de municípios do Siconfi está indisponível no momento.")
         else:
             tela.session_state["cadastro_siconfi"] = cadastro
-            coletar_na_sessao(cadastro)
+            coletar_na_sessao(cadastro, ColetaWeb)
         acompanhar_coleta()
         return
     if tela.session_state.get("coleta_web") is not None:
