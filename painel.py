@@ -23,14 +23,14 @@ from src.painel_fiscal_siconfi.siconfi import PILOTO, buscar_referencias
 from src.painel_fiscal_siconfi.ranking import ARQUIVO_LOCAL as ARQUIVO_RANKING, consultar_classificacao, ler_base_ranking
 from src.painel_fiscal_siconfi.economia import exibir_economia
 from src.painel_fiscal_siconfi.visualizacao import (
-    CORES_CONTABEIS, LIMITES_EXECUTIVO, exibir_evolucao, exibir_monitoramento, figuras_composicao, moeda,
+    CORES_CONTABEIS, LIMITES_EXECUTIVO, exibir_evolucao, figuras_simulacao, exibir_monitoramento, figuras_composicao, moeda,
     mostrar_grafico, percentual, relacao_mensal, unidade_monetaria,
 )
 
 
 ARQUIVO_SICONFI = Path(__file__).with_name("dados_siconfi.json")
 COMPETENCIA_INICIAL = "2026-07"
-CORES_GRAFICO = ["#007E80", "#3565C3", "#B65317", "#824BA8"]
+CORES_GRAFICO = ["#16858B", "#527DB7", "#A27123", "#8966A9"]
 NOMES_GRAFICO = {
     "rcl": "RCL acumulada",
     "rcl_ajustada": "RCL ajustada acumulada",
@@ -581,7 +581,7 @@ def preparar_comparacao(selecao, escolhidos, mes, indicador):
     return selecionado, serie.reindex(columns=escolhidos)
 
 
-def exibir_comparador(indicadores, municipios, nomes, mes, principal, area_graficos, ranking):
+def exibir_comparador(indicadores, municipios, nomes, mes, principal, ranking):
     anterior = tela.session_state.get("referencia_comparacao", principal)
     escolhidos = tela.session_state.get("filtro_cidades_comparadas", [])
     desejados = [principal, *(codigo for codigo in escolhidos if codigo not in (anterior, principal) and codigo in municipios)]
@@ -621,15 +621,14 @@ def exibir_comparador(indicadores, municipios, nomes, mes, principal, area_grafi
         )
     tabela.index = [nomes.get(codigo, f"Município {codigo}") for codigo in tabela.index]
     serie = serie.rename(columns=lambda codigo: nomes.get(codigo, codigo))
-    with area_graficos:
-        tela.markdown(f"**Comparação · {NOMES_GRAFICO[indicador]} em {formatar_competencia(mes)}**")
-        desenhar_comparacao(valores_mes, indicador == "percentual", dict(zip(nomes_selecionados, CORES_GRAFICO)))
-        if serie.notna().any().any():
-            serie.index = serie.index.to_timestamp()
-            desenhar_grafico(serie, indicador == "percentual", mes)
-            tela.caption(f"A linha tracejada marca {formatar_competencia(mes)}. Trechos sem dados ficam em branco.")
-        else:
-            tela.info("O indicador ainda está indisponível na série selecionada.")
+    tela.markdown(f"**Comparação · {NOMES_GRAFICO[indicador]} em {formatar_competencia(mes)}**")
+    desenhar_comparacao(valores_mes, indicador == "percentual", dict(zip(nomes_selecionados, CORES_GRAFICO)))
+    if serie.notna().any().any():
+        serie.index = serie.index.to_timestamp()
+        desenhar_grafico(serie, indicador == "percentual", mes)
+        tela.caption(f"A linha tracejada marca {formatar_competencia(mes)}. Trechos sem dados ficam em branco.")
+    else:
+        tela.info("O indicador ainda está indisponível na série selecionada.")
     with tela.expander("Ver valores da competência"):
         tela.dataframe(tabela.rename(columns=ROTULOS).rename_axis("Município").reset_index(), hide_index=True)
         tela.caption("A despesa abrange o Poder Executivo. O acumulado exige 12 competências consecutivas.")
@@ -699,39 +698,91 @@ def exibir_memoria(dados, competencia):
         tela.caption("[MSC e demonstrativos publicados no Siconfi](https://apidatalake.tesouro.gov.br/docs/siconfi/)")
 
 
+@tela.fragment
 def exibir_simulacao(atual, municipio, competencia):
-    receita, despesa = atual[["rcl_ajustada", "dtp"]]
-    if pd.isna(receita) or pd.isna(despesa) or receita <= 0:
-        return
+    receita, despesa = map(float, atual[["rcl_ajustada", "dtp"]])
     prefixo = f"simulacao_{municipio}_{competencia}_{receita}_{despesa}"
-    chave_receita, chave_despesa, chave_resultado = (f"{prefixo}_{campo}" for campo in ("rcl", "dtp", "resultado"))
+    chave_edicao = f"{prefixo}_edicao"
+    chave_ajustes = f"{prefixo}_ajustes"
+    edicao = tela.session_state.get(chave_edicao, 0)
+    ajuste_rcl, ajuste_dtp = tela.session_state.get(chave_ajustes, (0., 0.))
 
-    def restaurar():
-        for chave in (chave_receita, chave_despesa, chave_resultado):
-            tela.session_state.pop(chave, None)
+    def aplicar_cenario(percentual_rcl, percentual_dtp):
+        tela.session_state[chave_ajustes] = (receita * percentual_rcl / 100, despesa * percentual_dtp / 100)
+        tela.session_state[chave_edicao] = edicao + 1
 
-    tela.caption(f"Base apurada · RCL ajustada {moeda(receita)} · DTP {moeda(despesa)}")
-    with tela.form(prefixo):
-        esquerda, direita = tela.columns(2)
-        variacao_receita = esquerda.number_input("Variação da RCL ajustada (%)", min_value=-99.99, value=0.0, step=1.0, key=chave_receita)
-        variacao_despesa = direita.number_input("Variação da DTP (%)", min_value=-100.0, value=0.0, step=1.0, key=chave_despesa)
-        if tela.form_submit_button("Simular"):
-            tela.session_state[chave_resultado] = receita * (1 + variacao_receita/100), despesa * (1 + variacao_despesa/100)
-    tela.button("Restaurar valores apurados", on_click=restaurar, key=f"{prefixo}_restaurar")
-    if chave_resultado in tela.session_state:
-        receita_simulada, despesa_simulada = tela.session_state[chave_resultado]
+    tela.caption(f"Base apurada · RCL ajustada {moeda(receita)} · DTP {moeda(despesa)} · {percentual(atual['percentual'])}")
+    modo = tela.radio("Unidade dos ajustes", ["Percentual", "Valor absoluto"], horizontal=True, key=f"{prefixo}_modo")
+    with tela.popover("Cenários rápidos"):
+        for rotulo, ajustes in (("Queda da arrecadação · RCL −5%", (-5., 0.)),
+                               ("Reajuste de pessoal · DTP +5%", (0., 5.)),
+                               ("Expansão · RCL e DTP +5%", (5., 5.)),
+                               ("Estresse · RCL −10% e DTP +10%", (-10., 10.))):
+            tela.button(rotulo, on_click=aplicar_cenario, args=ajustes, key=f"{prefixo}_{rotulo}")
+    esquerda, direita = tela.columns(2)
+    chave = f"{prefixo}_{modo}_{edicao}"
+    if modo == "Percentual":
+        valores = (100 * ajuste_rcl / receita, 100 * ajuste_dtp / despesa if despesa else 0.)
+        if any(abs(valor) > 30 for valor in valores):
+            tela.caption("O modo percentual limita os ajustes a ±30%.")
+        inicial_rcl, inicial_dtp = [min(30., max(-30., round(valor*2)/2)) for valor in valores]
+        ajuste_rcl = receita * esquerda.slider("Variação da RCL ajustada (%)", -30., 30., inicial_rcl, .5, key=chave+"_rcl") / 100
+        ajuste_dtp = despesa * direita.slider("Variação da DTP (%)", -30., 30., inicial_dtp, .5, key=chave+"_dtp") / 100
+    else:
+        ajuste_rcl = esquerda.number_input("Ajuste da RCL (R$)", min_value=min(0., -receita + .01),
+                                          value=ajuste_rcl, step=1000., key=chave+"_rcl")
+        ajuste_dtp = direita.number_input("Ajuste da DTP (R$)", min_value=-despesa,
+                                          value=ajuste_dtp, step=1000., key=chave+"_dtp")
+    tela.session_state[chave_ajustes] = (ajuste_rcl, ajuste_dtp)
+    tela.button("Restaurar valores apurados", on_click=aplicar_cenario, args=(0., 0.), key=f"{prefixo}_restaurar")
+    receita_simulada, despesa_simulada = receita + ajuste_rcl, despesa + ajuste_dtp
+    if receita_simulada > 0 and despesa_simulada >= 0:
         comprometimento = 100 * despesa_simulada / receita_simulada
-        tela.metric("Comprometimento simulado", percentual(comprometimento),
-                    f"{formatar_numero(comprometimento - atual['percentual'])} p.p. ante a apuração", delta_color="off")
+        apurado = atual["percentual"]
+        colunas = tela.columns(3)
+        colunas[0].metric("RCL ajustada simulada", moeda(receita_simulada, True), moeda(receita_simulada - receita, True))
+        colunas[1].metric("DTP simulada", moeda(despesa_simulada, True), moeda(despesa_simulada - despesa, True), delta_color="inverse")
+        faixa, descricao = situacao_fiscal(comprometimento)
+        with colunas[2].container(key=f"cartao_comprometimento_{faixa}_simulacao"):
+            tela.metric("Comprometimento simulado", percentual(comprometimento),
+                        f"{formatar_numero(comprometimento - apurado)} p.p.", delta_color="off", border=True)
+        tela.caption(f"Situação simulada · {descricao}")
         for coluna, (nome, limite, _) in zip(tela.columns(3), LIMITES_EXECUTIVO):
-            coluna.metric(f"Margem simulada · {nome}", moeda(receita_simulada * limite/100 - despesa_simulada, True),
-                          f"{formatar_numero(limite - comprometimento)} p.p.", delta_color="off")
+            margem = receita_simulada * limite/100 - despesa_simulada
+            diferenca = margem - (receita * limite/100 - despesa)
+            coluna.metric(f"Margem simulada · {nome}", moeda(margem, True), moeda(diferenca, True))
+            coluna.caption(f"Margem apurada {moeda(receita * limite/100 - despesa, True)} · {formatar_numero(limite - comprometimento)} p.p. até o limite · {formatar_numero(apurado - comprometimento)} p.p. ante a base")
+        for chave, figura in figuras_simulacao(receita, despesa, receita_simulada, despesa_simulada, apurado, comprometimento):
+            mostrar_grafico(figura, chave, chave)
 
 
 def exibir_painel():
     tela.set_page_config(page_title="Painel Fiscal Municipal 3.0", layout="wide")
     estilo = Path(__file__).with_name("estilos.css")
     tela.html(estilo)
+    tela.html("""<script>
+    (() => {
+      const app = document.querySelector(".stApp");
+      if (!app || app.dataset.observandoTema) return;
+      app.dataset.observandoTema = "sim";
+      const atualizar = () => {
+        const canais = getComputedStyle(app).backgroundColor.match(/[0-9.]+/g)?.slice(0, 3).map(Number);
+        if (canais?.length === 3) {
+          app.dataset.temaPainel = canais[0]*.2126 + canais[1]*.7152 + canais[2]*.0722 < 128 ? "dark" : "light";
+        }
+      };
+      let pendente = 0;
+      const observar = () => {
+        if (pendente) return;
+        pendente = requestAnimationFrame(() => { pendente = 0; atualizar(); });
+      };
+      const observador = new MutationObserver(observar);
+      observador.observe(app, {attributes: true, attributeFilter: ["class", "style"]});
+      observador.observe(document.documentElement, {attributes: true, attributeFilter: ["class", "style"]});
+      observador.observe(document.head, {childList: true, subtree: true, attributes: true});
+      atualizar();
+    })();
+    </script>""", unsafe_allow_javascript=True)
     titulo, expandir, recolher, acoes = tela.columns([4, 1, 1, 1], vertical_alignment="center")
     titulo.title("Painel Fiscal Municipal")
     titulo.caption("Inteligência de dados e contabilidade pública")
@@ -844,9 +895,6 @@ def exibir_painel():
             oferecer_excel("Baixar Excel", f"painel_{municipio}.xlsx", "gerar_planilha",
                            dados, municipio, nomes.get(municipio, f"Município {municipio}"), competencia,
                            principal=True)
-        else:
-            tela.download_button("Baixar Excel", b"", disabled=True, type="primary",
-                                 icon=":material/download:", help="Baixe a MSC para habilitar a exportação.")
     status_fonte = {linha["competencia"]: linha["disponivel"] for linha in cobertura if linha["municipio"] == municipio}
     falhas = tela.session_state.get("falhas_conexao_siconfi", {})
     erro_atual = fonte != "Arquivos enviados" and any(
@@ -859,9 +907,8 @@ def exibir_painel():
         acao.button("Baixar dados pelo Siconfi", on_click=preparar_consulta, args=(municipio, str(competencia)),
                     type="primary", disabled=tela.session_state.get("coleta_web") is not None)
     comprometimento = selecionado["percentual"]
-    indicadores_fiscais = secao("Indicadores fiscais", ":material/monitoring:", essencial=True)
     if selecionado[["rcl", "dtp"]].notna().any():
-        with indicadores_fiscais:
+        with secao("Indicadores fiscais", ":material/monitoring:", essencial=True):
             tela.caption(f"Acumulado de {formatar_competencia(competencia - 11)} a {formatar_competencia(competencia)}")
             colunas = tela.container(key="cartoes_fiscais").columns(4)
             faixa, mensagem_fiscal = situacao_fiscal(comprometimento)
@@ -886,89 +933,104 @@ def exibir_painel():
                               delta=f"{formatar_numero(distancia)} p.p.",
                               delta_color="off", help=f"{moeda(saldo)}. Valor negativo indica excesso.", border=True)
             exibir_memoria(dados, competencia)
-    with secao("Monitoramento da LRF", ":material/balance:"):
-        exibir_monitoramento(dados, competencia, municipio, situacao_fiscal(comprometimento)[1])
-    evolucao = secao("Evolução histórica", ":material/stacked_line_chart:")
-    with evolucao:
-        exibir_evolucao(dados, competencia, municipio)
-        area_graficos = tela.container()
-    with secao("Análise econômica", ":material/query_stats:"):
-        exibir_economia(dados, competencia, municipio)
-    with secao("Composição contábil", ":material/table_chart:"):
-        campos = ["receitas_correntes", "deducoes_receita", "rcl_mensal", "pessoal_bruto",
-                  "terceirizacao", "deducoes_pessoal", "indenizacoes", "inativos_vinculados",
-                  "agentes_vinculados", "pessoal_liquido", "restos_considerados"]
-        janela = dados.reindex(pd.period_range(end=competencia, periods=12, freq="M"))
-        receita = janela["receitas_correntes"].sum(min_count=12)
-        saldo_rcl = selecionado["rcl"]
-        deducao_receita = janela["deducoes_receita"].sum(min_count=12)
-        ajuste_rcl = selecionado["rcl_ajustada"] - saldo_rcl
-        bruta = janela["pessoal_bruto"].sum(min_count=12)
-        deducoes = janela["deducoes_pessoal"].sum(min_count=12)
-        discriminadas = janela[["indenizacoes", "inativos_vinculados", "agentes_vinculados"]].sum(min_count=12)
-        # Séries restauradas de Excel podem conter só o total de exclusões.
-        if discriminadas.notna().all() and pd.notna(deducoes) and round(discriminadas.sum() * 100) == round(deducoes * 100):
-            rotulos_exclusoes = ("Indenizações", "Inativos vinculados", "Agentes vinculados")
-            valores_exclusoes = tuple(-discriminadas)
-        else:
-            rotulos_exclusoes, valores_exclusoes = ("Exclusões apuradas",), (-deducoes,)
-        cores = CORES_CONTABEIS
-        passos = (
-            ("rcl_ajustada", "Formação da RCL ajustada · 12 meses",
-             ("Receitas correntes", "Deduções líquidas", "Ajustes da RCL", "RCL ajustada"),
-             (receita, -deducao_receita, ajuste_rcl, selecionado["rcl_ajustada"]),
-             (cores["receitas_correntes"], cores["deducoes_receita"], cores["deducoes_receita"], cores["rcl_ajustada"])),
-            ("dtp", "Formação da DTP · 12 meses",
-             ("Pessoal bruto", *rotulos_exclusoes, "Restos a pagar", "DTP"),
-             (bruta, *valores_exclusoes, selecionado["restos_considerados"], selecionado["dtp"]),
-             (cores["pessoal_bruto"], *[cores["deducoes_pessoal"]]*len(rotulos_exclusoes),
-              cores["restos_considerados"], cores["dtp"])),
-        )
-        rotulos_componentes = {**ROTULOS, "rcl_mensal": "RCL · subtotal", "pessoal_liquido": "Despesa líquida com pessoal · subtotal"}
-        cores_componentes = {rotulos_componentes[campo]: cores[campo] for campo in campos if campo in cores}
-        parcelas = selecionado[[campo for campo in campos if campo in cores]].dropna().rename(index=rotulos_componentes)
-        graficos = dict(figuras_composicao(parcelas, passos, cores_componentes))
-        if "componentes" in graficos:
-            mostrar_grafico(graficos.pop("componentes"), "composicao_componentes", "composicao_componentes")
-            tela.caption("RCL e despesa líquida são subtotais. As barras não devem ser somadas.")
-        if graficos:
-            for coluna, (chave, figura) in zip(tela.columns(2) if len(graficos) > 1 else [tela.container()], graficos.items()):
-                with coluna:
-                    mostrar_grafico(figura, f"composicao_{chave}", f"composicao_{chave}")
-        if selecionado[campos].notna().any():
-            with tela.expander("Ver parcelas da competência"):
-                tela.dataframe(tabela_composicao(selecionado[campos]), hide_index=True)
-    valores_mensais = secao("Valores mensais", ":material/calendar_month:")
-    with valores_mensais:
-        mensal = dados_mensais(dados)
-        for coluna, (campo, titulo, formato) in zip(tela.columns(3), [
-            ("rcl_mensal", "RCL do mês", moeda), ("pessoal_liquido", "DLP do mês", moeda),
-            ("relacao", "Relação mensal DLP / RCL", percentual),
-        ]):
-            valor = mensal.at[competencia, campo]
-            if pd.isna(valor):
-                continue
-            coluna.metric(titulo, formato(valor), border=True)
-            with coluna.popover("Variações"):
-                for rotulo, anterior in [("Mês anterior", competencia - 1), ("Mesmo mês do ano anterior", competencia - 12)]:
-                    mostrar = "Não disponível"
-                    if anterior in mensal.index and pd.notna(valor) and pd.notna(mensal.at[anterior, campo]):
-                        diferenca = valor - mensal.at[anterior, campo]
-                        mostrar = f"{formatar_numero(diferenca)} p.p." if campo == "relacao" else moeda(diferenca)
-                    tela.caption(f"{rotulo}: {mostrar}")
-        tela.caption("A relação mensal não representa o limite fiscal de 12 meses.")
-        if selecionado[["rcl", "dtp"]].isna().any():
-            publicados = referencias.loc[
-                referencias["municipio"].eq(municipio) & referencias["competencia"].eq(str(competencia))
-                & referencias["indicador"].isin(["rcl", "rcl_ajustada", "dtp"])
-            ]
-            if not publicados.empty:
-                with tela.expander("Valores oficiais publicados para a competência"):
-                    tela.dataframe(publicados.assign(
-                        Indicador=publicados["indicador"].map(ROTULOS),
-                        Valor=publicados["valor"].map(formatar_dinheiro),
-                    )[["Indicador", "Valor", "origem"]].rename(columns={"origem": "Fonte"}), hide_index=True)
-    if pagina == "Exportação de dados":
+    if dados["percentual"].notna().any():
+        with secao("Monitoramento da LRF", ":material/balance:"):
+            exibir_monitoramento(dados, competencia, municipio, situacao_fiscal(comprometimento)[1])
+    if dados[["rcl_mensal", "pessoal_liquido", "rcl", "dtp"]].notna().any().any():
+        with secao("Evolução histórica", ":material/stacked_line_chart:"):
+            exibir_evolucao(dados, competencia, municipio)
+    if dados[["rcl", "dtp"]].notna().any().any():
+        with secao("Análise econômica", ":material/query_stats:"):
+            exibir_economia(dados, competencia, municipio)
+    if selecionado[["rcl", "dtp", "receitas_correntes", "pessoal_bruto", "deducoes_receita", "deducoes_pessoal"]].notna().any():
+        with secao("Composição contábil", ":material/table_chart:"):
+            campos = ["receitas_correntes", "deducoes_receita", "rcl_mensal", "pessoal_bruto",
+                      "terceirizacao", "deducoes_pessoal", "indenizacoes", "inativos_vinculados",
+                      "agentes_vinculados", "pessoal_liquido", "restos_considerados"]
+            janela = dados.reindex(pd.period_range(end=competencia, periods=12, freq="M"))
+            receita = janela["receitas_correntes"].sum(min_count=12)
+            saldo_rcl = selecionado["rcl"]
+            deducao_receita = janela["deducoes_receita"].sum(min_count=12)
+            ajuste_rcl = selecionado["rcl_ajustada"] - saldo_rcl
+            bruta = janela["pessoal_bruto"].sum(min_count=12)
+            deducoes = janela["deducoes_pessoal"].sum(min_count=12)
+            discriminadas = janela[["indenizacoes", "inativos_vinculados", "agentes_vinculados"]].sum(min_count=12)
+            # Séries restauradas de Excel podem conter só o total de exclusões.
+            if discriminadas.notna().all() and pd.notna(deducoes) and round(discriminadas.sum() * 100) == round(deducoes * 100):
+                rotulos_exclusoes = ("Indenizações", "Inativos vinculados", "Agentes vinculados")
+                valores_exclusoes = tuple(-discriminadas)
+            else:
+                rotulos_exclusoes, valores_exclusoes = ("Exclusões apuradas",), (-deducoes,)
+            cores = CORES_CONTABEIS
+            passos = (
+                ("rcl_ajustada", "Formação da RCL ajustada · 12 meses",
+                 ("Receitas correntes", "Deduções líquidas", "Subtotal da RCL", "Ajustes legais", "RCL ajustada"),
+                 (receita, -deducao_receita, saldo_rcl, ajuste_rcl, selecionado["rcl_ajustada"]),
+                 (cores["receitas_correntes"], cores["deducoes_receita"], cores["rcl_mensal"], cores["deducoes_receita"], cores["rcl_ajustada"]), (2,)),
+                ("dtp", "Formação da DTP · 12 meses",
+                 ("Pessoal bruto", *rotulos_exclusoes, "Subtotal da despesa líquida", "Restos a pagar", "DTP"),
+                 (bruta, *valores_exclusoes, janela["pessoal_liquido"].sum(min_count=12), selecionado["restos_considerados"], selecionado["dtp"]),
+                 (cores["pessoal_bruto"], *[cores["deducoes_pessoal"]]*len(rotulos_exclusoes),
+                  cores["pessoal_liquido"], cores["restos_considerados"], cores["dtp"]), (1 + len(rotulos_exclusoes),)),
+            )
+            rotulos_componentes = {**ROTULOS, "rcl_mensal": "RCL · subtotal", "pessoal_liquido": "Despesa líquida com pessoal · subtotal"}
+            cores_componentes = {rotulos_componentes[campo]: cores[campo] for campo in campos if campo in cores}
+            parcelas = selecionado[[campo for campo in campos if campo in cores]].dropna().rename(index=rotulos_componentes)
+            naturezas = {
+                "receitas_correntes": "Receita · ponto de partida da RCL ajustada",
+                "deducoes_receita": "Dedução líquida · integra o cálculo da RCL",
+                "rcl_mensal": "Subtotal de receita · parcela da RCL antes dos ajustes",
+                "pessoal_bruto": "Despesa · ponto de partida da DTP",
+                "deducoes_pessoal": "Exclusão · reduz a despesa bruta de pessoal",
+                "pessoal_liquido": "Subtotal de despesa · parcela mensal da DTP",
+                "restos_considerados": "Ajuste · saldo líquido de restos a pagar incorporado à DTP",
+            }
+            graficos = dict(figuras_composicao(parcelas, passos, cores_componentes,
+                                             {rotulos_componentes[campo]: texto for campo, texto in naturezas.items()}))
+            componentes = graficos.pop("componentes", None)
+            if graficos:
+                for coluna, (chave, figura) in zip(tela.columns(2) if len(graficos) > 1 else [tela.container()], graficos.items()):
+                    with coluna:
+                        mostrar_grafico(figura, f"composicao_{chave}", f"composicao_{chave}")
+            if componentes is not None:
+                tela.caption("Principais parcelas da competência usadas na RCL ajustada e na DTP. RCL e despesa líquida são subtotais.")
+                mostrar_grafico(componentes, "composicao_componentes", "composicao_componentes")
+            if selecionado[campos].notna().any():
+                with tela.expander("Ver parcelas da competência"):
+                    tela.dataframe(tabela_composicao(selecionado[campos]), hide_index=True)
+    tem_referencias_mensais = (referencias["municipio"].eq(municipio) & referencias["competencia"].eq(str(competencia))
+                              & referencias["indicador"].isin(["rcl", "rcl_ajustada", "dtp"])).any()
+    if selecionado[["rcl_mensal", "pessoal_liquido"]].notna().any() or tem_referencias_mensais:
+        with secao("Valores mensais", ":material/calendar_month:"):
+            mensal = dados_mensais(dados)
+            for coluna, (campo, titulo, formato) in zip(tela.columns(3), [
+                ("rcl_mensal", "RCL do mês", moeda), ("pessoal_liquido", "DLP do mês", moeda),
+                ("relacao", "Relação mensal DLP / RCL", percentual),
+            ]):
+                valor = mensal.at[competencia, campo]
+                if pd.isna(valor):
+                    continue
+                coluna.metric(titulo, formato(valor), border=True)
+                with coluna.popover("Variações"):
+                    for rotulo, anterior in [("Mês anterior", competencia - 1), ("Mesmo mês do ano anterior", competencia - 12)]:
+                        mostrar = "Não disponível"
+                        if anterior in mensal.index and pd.notna(valor) and pd.notna(mensal.at[anterior, campo]):
+                            diferenca = valor - mensal.at[anterior, campo]
+                            mostrar = f"{formatar_numero(diferenca)} p.p." if campo == "relacao" else moeda(diferenca)
+                        tela.caption(f"{rotulo}: {mostrar}")
+            tela.caption("A relação mensal não representa o limite fiscal de 12 meses.")
+            if selecionado[["rcl", "dtp"]].isna().any():
+                publicados = referencias.loc[
+                    referencias["municipio"].eq(municipio) & referencias["competencia"].eq(str(competencia))
+                    & referencias["indicador"].isin(["rcl", "rcl_ajustada", "dtp"])
+                ]
+                if not publicados.empty:
+                    with tela.expander("Valores oficiais publicados para a competência"):
+                        tela.dataframe(publicados.assign(
+                            Indicador=publicados["indicador"].map(ROTULOS),
+                            Valor=publicados["valor"].map(formatar_dinheiro),
+                        )[["Indicador", "Valor", "origem"]].rename(columns={"origem": "Fonte"}), hide_index=True)
+    if pagina == "Exportação de dados" and dados["receitas_correntes"].notna().any():
         with tela.sidebar:
             exportacao = dados.reset_index().rename(columns=ROTULOS).to_csv(index=False, sep=";", decimal=",")
             tela.download_button("Baixar dados da apuração (CSV)", exportacao.encode("utf-8-sig"),
@@ -979,9 +1041,10 @@ def exibir_painel():
         exibir_conciliacao(dados, municipio, competencia, referencias)
     with secao("Ranking Siconfi", ":material/workspace_premium:"):
         exibir_ranking(municipio, nomes, ranking_oficial)
-    with secao("Simulação fiscal", ":material/tune:"):
-        exibir_simulacao(selecionado, municipio, competencia)
+    if pd.notna(comprometimento) and selecionado["dtp"] >= 0:
+        with secao("Simulação fiscal", ":material/tune:"):
+            exibir_simulacao(selecionado, municipio, competencia)
     with secao("Comparação entre municípios", ":material/compare_arrows:"):
-        exibir_comparador(indicadores, municipios, nomes, competencia, municipio, area_graficos, ranking_oficial)
+        exibir_comparador(indicadores, municipios, nomes, competencia, municipio, ranking_oficial)
 
 exibir_painel()

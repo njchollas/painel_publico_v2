@@ -77,7 +77,32 @@ def enquadrar_grafico(figura, *, datas=None, eixo_numerico="y", identificador=""
     figura.update_layout(uirevision=f"{identificador}|{figura.layout.xaxis.range}|{figura.layout.yaxis.range}")
 
 
+def cor_grafica(cor):
+    # Tons intermediários mantêm o contraste ao trocar o tema no navegador.
+    return {"#55A89E": "#237F75", "#7C9FD1": "#527DB7", "#D98B79": "#AD5B47",
+            "#C69A45": "#A27123", "#116B65": "#237F75", "#315D9B": "#4772B3",
+            "#69528D": "#8966A9", "#8759AB": "#8966A9"}.get(cor, cor)
+
+
+def rotular_pontos(figura, x, valores, competencia, formatador):
+    validos = [i for i, valor in enumerate(valores) if pd.notna(valor)]
+    if not validos:
+        return
+    selecionado = next((i for i in validos if pd.Timestamp(x[i]).to_period("M") == competencia), None)
+    ultimo = validos[-1]
+    for i in dict.fromkeys(j for j in (selecionado, ultimo) if j is not None):
+        figura.add_annotation(x=x[i], y=valores[i], text=formatador(valores[i]), showarrow=False,
+                              yshift=-13 if i == ultimo and selecionado is not None and 0 < ultimo-selecionado <= 2 else 13,
+                              xanchor="right" if i == ultimo else "center")
+
+
 def mostrar_grafico(figura, chave, nome_arquivo, **opcoes):
+    for traco in figura.data:
+        for estilo in (getattr(traco, "line", None), getattr(traco, "marker", None)):
+            if estilo is not None and isinstance(estilo.color, str):
+                estilo.color = cor_grafica(estilo.color)
+            elif estilo is not None and isinstance(estilo.color, (tuple, list)):
+                estilo.color = [cor_grafica(cor) if isinstance(cor, str) else cor for cor in estilo.color]
     figura.update_layout(separators=",.", font=dict(family="system-ui, sans-serif"),
                          legend=dict(orientation="h"), hoverlabel=dict(namelength=-1))
     figura.update_xaxes(showgrid=False, zeroline=False)
@@ -146,7 +171,7 @@ def figura_lrf(serie, competencia, municipio):
         figura.add_annotation(xref="paper", x=1, y=limite, xanchor="left", xshift=5, showarrow=False,
                               text=f"{nome} {percentual(limite)}", font=dict(size=10))
     figura.add_scatter(x=datas, y=serie, mode="lines+markers", connectgaps=False,
-                       line=dict(color=CORES_CONTABEIS["receitas_correntes"], width=3),
+                       line=dict(color=CORES_CONTABEIS["receitas_correntes"], width=3.25), marker=dict(size=7),
                        customdata=[formatar_competencia(mes) for mes in serie.index],
                        hovertemplate="%{customdata} · %{y:.2f}%<extra>Apurado</extra>")
     if competencia in validas.index:
@@ -155,8 +180,7 @@ def figura_lrf(serie, competencia, municipio):
         figura.add_scatter(x=[competencia.to_timestamp()], y=[atual], mode="markers",
                            marker=dict(size=12, color=CORES_CONTABEIS["rcl_ajustada"]),
                            hovertemplate=f"{formatar_competencia(competencia)} · {percentual(atual)}<extra></extra>")
-        figura.add_annotation(x=competencia.to_timestamp(), y=atual, yshift=14, showarrow=False,
-                              text=percentual(atual), xanchor="right" if competencia == validas.index[-1] else "auto")
+    rotular_pontos(figura, datas, serie.tolist(), competencia, percentual)
     figura.update_layout(height=350, showlegend=False, margin=dict(l=8, r=115, t=22, b=35))
     figura.update_yaxes(ticksuffix="%", title="DTP / RCL ajustada")
     enquadrar_grafico(figura, datas=datas, identificador=f"lrf-{municipio}-{competencia}", incluir_zero=False)
@@ -193,7 +217,7 @@ def exibir_monitoramento(dados, competencia, municipio, interpretacao):
 
 
 @tela.cache_data(max_entries=32, show_spinner=False)
-def figuras_composicao(valores, passos, cores=None):
+def figuras_composicao(valores, passos, cores=None, naturezas=None):
     graficos = carregar_plotly()
     if graficos is None:
         return []
@@ -203,22 +227,30 @@ def figuras_composicao(valores, passos, cores=None):
         divisor, unidade = unidade_monetaria(valores)
         figura = graficos.Figure(graficos.Bar(x=valores / divisor, y=valores.index, orientation="h",
                                  marker_color=[(cores or {}).get(nome, "#4772B3") for nome in valores.index],
-                                 customdata=valores.map(moeda), hovertemplate="%{y}: %{customdata}<extra></extra>"))
+                                 customdata=list(zip(valores.map(moeda), [(naturezas or {}).get(nome, "") for nome in valores.index])),
+                                 hovertemplate="%{y} · %{customdata[0]}<br>%{customdata[1]}<extra></extra>"))
         figura.update_layout(title="Componentes e subtotais da competência", height=350,
                              margin=dict(l=12, r=12, t=50, b=30))
         figura.update_xaxes(title=f"R$ {unidade}".rstrip(), tickformat=",.2~f")
         enquadrar_grafico(figura, eixo_numerico="x", identificador="composicao")
         figuras.append(("componentes", figura))
-    for chave, titulo, rotulos, parcelas, paleta in passos:
+    for chave, titulo, rotulos, parcelas, paleta, subtotais in passos:
         if not all(pd.notna(v) for v in parcelas):
             continue
         centavos = [round(v * 100) for v in parcelas]
-        if sum(centavos[:-1]) != centavos[-1]:
+        saldos, bases, acumulado = [], [], 0
+        for posicao, valor in enumerate(centavos):
+            absoluto = posicao in subtotais or posicao == len(centavos) - 1
+            bases.append(0 if absoluto else acumulado)
+            if absoluto and valor != acumulado:
+                break
+            if not absoluto:
+                acumulado += valor
+            saldos.append(acumulado)
+        if len(saldos) != len(centavos):
             continue
-        saldos = pd.Series(centavos[:-1]).cumsum().tolist()
-        divisor, unidade = unidade_monetaria(v / 100 for v in [*saldos, centavos[-1]])
+        divisor, unidade = unidade_monetaria(v / 100 for v in saldos)
         escala = 100 * divisor
-        bases = [0, *saldos[:-1], 0]
         posicoes = list(range(len(parcelas)))
         textos = [moeda(v / 100, True) for v in centavos]
         figura = graficos.Figure(graficos.Bar(
@@ -226,7 +258,7 @@ def figuras_composicao(valores, passos, cores=None):
             width=0.62, marker_color=paleta, text=textos, textposition="auto", insidetextanchor="middle",
             customdata=list(zip(rotulos, [moeda(v / 100) for v in centavos])),
             hovertemplate="%{customdata[0]} · %{customdata[1]}<extra></extra>"))
-        for posicao, saldo in enumerate(saldos):
+        for posicao, saldo in enumerate(saldos[:-1]):
             figura.add_shape(type="line", x0=posicao + .31, x1=posicao + .69,
                              y0=saldo / escala, y1=saldo / escala,
                              line=dict(color="#8795A9", width=1, dash="dot"))
@@ -289,9 +321,10 @@ def preparar_evolucao(_graficos, dados, competencia, municipio, modo):
         indices_validos = serie.index[serie.notna()]
         serie = serie.loc[indices_validos.min():indices_validos.max()]
         x = serie.index.to_timestamp()
-        figura.add_scatter(x=x, y=serie, name=modo, mode="lines+markers", line=dict(color=CORES_CONTABEIS["dtp"], width=3),
+        figura.add_scatter(x=x, y=serie, name=modo, mode="lines+markers", line=dict(color=CORES_CONTABEIS["dtp"], width=3.25), marker=dict(size=7),
                            customdata=serie.map(percentual), hovertemplate="%{customdata}<extra>%{fullData.name}</extra>")
         figura.update_yaxes(title="Percentual", ticksuffix="%")
+        rotular_pontos(figura, x, serie.tolist(), competencia, percentual)
     else:
         mensal = modo == "Evolução mensal"
         receita, despesa = ("rcl_mensal", "pessoal_liquido") if mensal else ("rcl", "dtp")
@@ -305,9 +338,10 @@ def preparar_evolucao(_graficos, dados, competencia, municipio, modo):
                        marker_color=CORES_CONTABEIS["pessoal_liquido" if mensal else "dtp"], customdata=dados[despesa].map(moeda),
                        hovertemplate="%{customdata}<extra>%{fullData.name}</extra>")
         figura.add_scatter(x=x, y=dados[receita] / divisor, name="Receita Corrente Líquida (RCL)",
-                           mode="lines+markers", line=dict(color=CORES_CONTABEIS["rcl_mensal"], width=3),
+                           mode="lines+markers", line=dict(color=CORES_CONTABEIS["rcl_mensal"], width=3.25), marker=dict(size=7),
                            customdata=dados[receita].map(moeda), hovertemplate="%{customdata}<extra>%{fullData.name}</extra>")
         figura.update_yaxes(title=f"R$ {unidade}".rstrip())
+        rotular_pontos(figura, x, (dados[receita]/divisor).tolist(), competencia, lambda v: moeda(v*divisor, True))
     if indices_validos.min() <= competencia <= indices_validos.max():
         figura.add_vline(x=competencia.to_timestamp().to_pydatetime(), line_dash="dot", line_color="#8795A9")
     rotulos_meses = {mes.strftime("%b/%y"): formatar_competencia(mes) for mes in dados.index}
@@ -317,3 +351,33 @@ def preparar_evolucao(_graficos, dados, competencia, municipio, modo):
     enquadrar_grafico(figura, datas=x, identificador=f"{municipio}-{competencia}-{modo}",
                      incluir_zero=modo != "Comprometimento mensal")
     return figura
+
+@tela.cache_data(max_entries=16, show_spinner=False)
+def figuras_simulacao(receita, despesa, receita_simulada, despesa_simulada, apurado, simulado):
+    graficos = carregar_plotly()
+    if graficos is None:
+        return []
+    faixa = graficos.Figure()
+    minimo, maximo = limites_numericos([apurado, simulado, 56])
+    limites = (minimo, 48.6, 51.3, 54, maximo)
+    for inicio, fim, cor in zip(limites, limites[1:], ("#34A975", "#DCB648", "#D37338", "#BE3447")):
+        faixa.add_vrect(x0=inicio, x1=fim, line_width=0, fillcolor=cor, opacity=.13)
+    for nome, limite, cor in LIMITES_EXECUTIVO:
+        faixa.add_vline(x=limite, line_color=cor, line_dash="dot")
+    for rotulo, valor, cor in (("Apurado", apurado, "#16858B"), ("Simulado", simulado, "#69528D")):
+        faixa.add_scatter(x=[valor], y=[rotulo], mode="markers", name=rotulo, marker=dict(size=13, color=cor),
+                          hovertemplate=f"{rotulo} · {percentual(valor)}<extra></extra>")
+    faixa.update_layout(title="Posição nas faixas da LRF", height=220, showlegend=False, margin=dict(l=8,r=12,t=50,b=35))
+    faixa.update_xaxes(ticksuffix="%")
+    enquadrar_grafico(faixa, eixo_numerico="x", identificador="faixa_simulacao")
+    antes_depois = graficos.Figure()
+    divisor, unidade = unidade_monetaria([receita, despesa, receita_simulada, despesa_simulada])
+    for nome, atual, novo, campo in (("RCL ajustada", receita, receita_simulada, "rcl_ajustada"),
+                                   ("DTP", despesa, despesa_simulada, "dtp")):
+        antes_depois.add_bar(x=["Apurado", "Simulado"], y=[atual/divisor, novo/divisor], name=nome,
+                            marker_color=CORES_CONTABEIS[campo], customdata=[moeda(atual), moeda(novo)],
+                            hovertemplate="%{x} · %{customdata}<extra>%{fullData.name}</extra>")
+    antes_depois.update_layout(title="Antes e depois", height=290, barmode="group", margin=dict(l=8,r=12,t=50,b=35))
+    antes_depois.update_yaxes(title=f"R$ {unidade}".rstrip())
+    enquadrar_grafico(antes_depois, identificador="comparacao_simulacao")
+    return [("faixa_simulacao", faixa), ("comparacao_simulacao", antes_depois)]
