@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "painel-fiscal-siconfi"
+version = "2.0.0"
+requires-python = ">=3.11"
+dependencies = ["kedro>=1.4,<2", "openpyxl>=3.1.5,<4", "pandas>=2.2,<4", "requests>=2.32.4,<3", "streamlit>=1.56,<2", "urllib3>=2,<3"]
+
+[tool.kedro]
+package_name = "painel_fiscal_siconfi"
+project_name = "Painel Fiscal Municipal 2.0"
+kedro_init_version = "1.7.0"
+source_dir = "src"

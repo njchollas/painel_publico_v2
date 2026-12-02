@@ -1,0 +1,3 @@
+arquivos_msc:
+  type: painel_fiscal_siconfi.fontes.ArquivosMunicipais
+  pasta: "."

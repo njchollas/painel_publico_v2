@@ -1,0 +1,15 @@
+pyproject.toml
+src/painel_fiscal/__init__.py
+src/painel_fiscal/conciliacao.py
+src/painel_fiscal/fontes.py
+src/painel_fiscal/pipeline_registry.py
+src/painel_fiscal/planilha.py
+src/painel_fiscal/settings.py
+src/painel_fiscal/siconfi.py
+src/painel_fiscal/fluxos/fiscal/etapas.py
+src/painel_fiscal/fluxos/fiscal/fluxo.py
+src/painel_fiscal_siconfi.egg-info/PKG-INFO
+src/painel_fiscal_siconfi.egg-info/SOURCES.txt
+src/painel_fiscal_siconfi.egg-info/dependency_links.txt
+src/painel_fiscal_siconfi.egg-info/requires.txt
+src/painel_fiscal_siconfi.egg-info/top_level.txt

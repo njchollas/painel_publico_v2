@@ -1,0 +1,3 @@
+kedro<2,>=1.4
+pandas<4,>=2.2
+streamlit<2,>=1.56

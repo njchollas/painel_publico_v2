@@ -1,0 +1,6 @@
+kedro<2,>=1.4
+openpyxl<4,>=3.1.5
+pandas<4,>=2.2
+requests<3,>=2.32.4
+streamlit<2,>=1.56
+urllib3<3,>=2

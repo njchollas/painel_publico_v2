@@ -1,0 +1,10 @@
+Metadata-Version: 2.4
+Name: painel-fiscal-siconfi
+Version: 2.0.0
+Requires-Python: >=3.11
+Requires-Dist: kedro<2,>=1.4
+Requires-Dist: openpyxl<4,>=3.1.5
+Requires-Dist: pandas<4,>=2.2
+Requires-Dist: requests<3,>=2.32.4
+Requires-Dist: streamlit<2,>=1.56
+Requires-Dist: urllib3<3,>=2

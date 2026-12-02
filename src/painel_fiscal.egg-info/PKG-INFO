@@ -1,0 +1,7 @@
+Metadata-Version: 2.4
+Name: painel-fiscal
+Version: 0.1.0
+Requires-Python: >=3.11
+Requires-Dist: kedro<2,>=1.4
+Requires-Dist: pandas<4,>=2.2
+Requires-Dist: streamlit<2,>=1.56
