@@ -1,5 +1,6 @@
 from pathlib import Path
 from datetime import date
+from importlib import import_module
 import json
 from logging import getLogger
 from queue import Empty
@@ -14,7 +15,6 @@ from requests import RequestException as ErroDeConsulta
 
 from src.painel_fiscal_siconfi.fluxos.fiscal.fluxo import calcular_indicadores
 from src.painel_fiscal_siconfi.conciliacao import comparar_publicados
-from src.painel_fiscal_siconfi.planilha import gerar_planilha, gerar_planilha_comparativa
 from src.painel_fiscal_siconfi.siconfi import PILOTO, listar_municipios_rs
 from src.painel_fiscal_siconfi.visualizacao import exibir_evolucao, exibir_limites, moeda, percentual, relacao_mensal
 
@@ -75,6 +75,18 @@ def ordenar_municipios(codigos, nomes):
 def listar_competencias(indicadores):
     meses = indicadores.loc[indicadores["receitas_correntes"].notna(), "competencia"].unique()
     return [str(mes) for mes in sorted(meses, reverse=True)]
+
+
+def oferecer_excel(rotulo, arquivo, gerador, *argumentos):
+    try:
+        modulo = import_module("src.painel_fiscal_siconfi.planilha")
+        gerar = getattr(modulo, gerador)
+    except (ImportError, AttributeError):
+        getLogger(__name__).exception("Falha ao carregar o gerador de Excel %s.", gerador)
+        tela.warning("Este download em Excel está indisponível. Confira a revisão de planilha.py e a instalação de openpyxl.")
+        return
+    tela.download_button(rotulo, gerar(*argumentos), file_name=arquivo,
+                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 @tela.cache_data(max_entries=4, show_spinner="Apurando os dados da MSC…")
@@ -306,10 +318,8 @@ def exibir_comparador(indicadores, municipios, nomes):
         for codigo in escolhidos
     }
     if bases:
-        tela.download_button("Baixar comparação em Excel com fórmulas",
-                             gerar_planilha_comparativa(bases, nomes, mes),
-                             file_name="comparacao_municipios.xlsx",
-                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        oferecer_excel("Baixar comparação em Excel com fórmulas", "comparacao_municipios.xlsx",
+                       "gerar_planilha_comparativa", bases, nomes, mes)
 
 
 def exibir_painel():
@@ -479,9 +489,8 @@ def exibir_painel():
     if atualizacao is not None:
         contexto += f" · Atualizado em {atualizacao:%d/%m/%Y às %H:%M} (Brasília)"
     tela.caption(contexto)
-    plano = gerar_planilha(dados, municipio, nomes.get(municipio, f"Município {municipio}"), competencia)
-    tela.download_button("Baixar Excel com fórmulas", plano, file_name=f"painel_{municipio}.xlsx",
-                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    oferecer_excel("Baixar Excel com fórmulas", f"painel_{municipio}.xlsx", "gerar_planilha",
+                   dados, municipio, nomes.get(municipio, f"Município {municipio}"), competencia)
     if pagina == "Visão geral":
         tela.subheader("Indicadores de 12 meses")
         tela.caption(f"Janela de {competencia - 11:%m/%Y} a {competencia:%m/%Y}")
