@@ -34,6 +34,11 @@ def gerar_planilha(dados, municipio, nome, competencia):
     resumo = livro.active
     resumo.title = "Painel"
     base = livro.create_sheet("Base mensal")
+    montar_municipio(resumo, base, dados, municipio, nome, competencia)
+    return salvar_planilha(livro)
+
+
+def montar_municipio(resumo, base, dados, municipio, nome, competencia):
     resumo.append(["Painel fiscal municipal"])
     resumo.append([f"{nome} · IBGE {municipio} · Poder Executivo"])
     resumo.append(["Mês de referência", competencia.to_timestamp().date()])
@@ -107,6 +112,44 @@ def gerar_planilha(dados, municipio, nome, competencia):
         base.column_dimensions[letra(coluna)].width = 20
     base.freeze_panes = "B4"
     destacar_cabecalho(base, 3, 10)
+    if base.title != "Base mensal":
+        for linha in resumo.iter_rows():
+            for celula in linha:
+                if celula.data_type == "f":
+                    celula.value = celula.value.replace("'Base mensal'!", f"'{base.title}'!")
+
+
+def gerar_planilha_comparativa(bases, nomes, competencia):
+    livro = Workbook()
+    livro.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True)
+    comparacao = livro.active
+    comparacao.title = "Comparação"
+    comparacao.append(["Comparação municipal · Poder Executivo"])
+    comparacao.append(["Mês de referência", competencia.to_timestamp().date()])
+    comparacao["B2"].number_format = "mm/yyyy"
+    comparacao["B2"].fill = PatternFill("solid", fgColor="FFF1C7")
+    comparacao.append(["Altere B2 para recalcular as cidades. Consulte as abas de cada município para editar a base."])
+    comparacao.merge_cells("A1:E1")
+    comparacao.merge_cells("A3:E3")
+    comparacao.append(["Município", "RCL", "RCL ajustada", "DTP", "DTP sobre a RCL ajustada"])
+    for municipio, dados in bases.items():
+        nome = nomes.get(municipio, f"Município {municipio}")
+        resumo = livro.create_sheet(f"Painel {municipio}")
+        base = livro.create_sheet(f"Base {municipio}")
+        montar_municipio(resumo, base, dados, municipio, nome, competencia)
+        resumo["B3"] = "='Comparação'!B2"
+        referencias = [f"'{resumo.title}'!B{linha}" for linha in (7, 8, 14, 15)]
+        comparacao.append([nome, *(f'=IF(ISNUMBER({ref}),{ref},"")' for ref in referencias)])
+        for celula in comparacao[comparacao.max_row][1:]:
+            celula.number_format = "0.00%" if celula.column == 5 else FORMATO_MOEDA
+    for coluna, largura in zip("ABCDE", [36, 20, 20, 20, 24]):
+        comparacao.column_dimensions[coluna].width = largura
+    destacar_cabecalho(comparacao, 1, 5)
+    destacar_cabecalho(comparacao, 4, 5)
+    return salvar_planilha(livro)
+
+
+def salvar_planilha(livro):
     saida = BytesIO()
     livro.save(saida)
     return saida.getvalue()

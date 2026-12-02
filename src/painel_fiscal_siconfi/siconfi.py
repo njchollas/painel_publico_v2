@@ -2,6 +2,7 @@ import csv
 from decimal import Decimal
 from io import StringIO
 from time import monotonic, sleep
+from threading import Lock
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -12,6 +13,7 @@ from urllib3.util import Retry
 ENDERECO = "https://apidatalake.tesouro.gov.br/ords/cdwhprd/siconfi/tt/"
 INTERVALO_CONSULTAS = 1.0
 _proxima_consulta = 0.0
+_controle_consultas = Lock()
 PILOTO = {"4312476": "Morro Reuter (RS)", "4314423": "Picada Café (RS)"}
 CONSULTAS = (
     ("msc_orcamentaria", 6, "period_change", ("6212", "6213", "6221303", "6221304", "6221307", "6319")),
@@ -34,6 +36,11 @@ CONTAS_RGF = {
 
 
 def solicitar_pagina(sessao, rota, parametros):
+    with _controle_consultas:
+        return _solicitar_pagina(sessao, rota, parametros)
+
+
+def _solicitar_pagina(sessao, rota, parametros):
     global _proxima_consulta
     for tentativa in range(5):
         espera = _proxima_consulta - monotonic()
