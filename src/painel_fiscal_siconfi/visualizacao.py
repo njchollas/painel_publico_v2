@@ -119,6 +119,13 @@ def exibir_limites(valor):
 
 
 def desenhar_faixa(graficos, valor):
+    figura = preparar_faixa(graficos, valor)
+    mostrar_grafico(figura, "faixa_lrf", "limites_de_pessoal", displayModeBar=False, scrollZoom=False)
+
+
+@tela.cache_data(max_entries=32, show_spinner=False)
+def preparar_faixa(_graficos, valor):
+    graficos = _graficos
     extremos = [min(0, valor), 48.6, 51.3, 54.0, max(60, valor * 1.04)]
     faixas = ["Abaixo do alerta", "Faixa de alerta", "Faixa prudencial", "Acima do máximo"]
     cores = ["#2B885B", "#DCB648", "#D37338", "#BE3447"]
@@ -135,7 +142,7 @@ def desenhar_faixa(graficos, valor):
     figura.update_yaxes(visible=False, fixedrange=True)
     figura.update_layout(barmode="overlay", height=100, margin=dict(l=8, r=8, t=8, b=28))
     enquadrar_grafico(figura, eixo_numerico="x", identificador=f"faixa-{valor}")
-    mostrar_grafico(figura, "faixa_lrf", "limites_de_pessoal", displayModeBar=False, scrollZoom=False)
+    return figura
 
 
 def exibir_evolucao(dados, competencia, municipio=None):
@@ -168,12 +175,23 @@ def exibir_evolucao(dados, competencia, municipio=None):
 
 
 def desenhar_evolucao(graficos, dados, competencia, municipio, modo):
-    figura = graficos.Figure()
+    figura = preparar_evolucao(graficos, dados, competencia, municipio, modo)
+    if figura is None:
+        tela.info("Não há valores para esta série no período selecionado.")
+        return
+    if modo == "Comprometimento mensal":
+        tela.caption("Despesa líquida com pessoal do mês dividida pela RCL do mesmo mês. Relação descritiva mensal.")
+    slug = modo.lower().replace(" ", "_")
+    mostrar_grafico(figura, f"evolucao_{slug}", f"evolucao_{slug}")
+
+
+@tela.cache_data(max_entries=64, show_spinner=False)
+def preparar_evolucao(_graficos, dados, competencia, municipio, modo):
+    figura = _graficos.Figure()
     if modo in ("Comprometimento mensal", "Monitoramento da LRF"):
         serie = relacao_mensal(dados) if modo == "Comprometimento mensal" else dados["percentual"]
         if not serie.notna().any():
-            tela.info("Não há valores para esta série no período selecionado.")
-            return
+            return None
         indices_validos = serie.index[serie.notna()]
         serie = serie.loc[indices_validos.min():indices_validos.max()]
         x = serie.index.to_timestamp()
@@ -183,15 +201,12 @@ def desenhar_evolucao(graficos, dados, competencia, municipio, modo):
             for nome, limite, cor in LIMITES_EXECUTIVO:
                 figura.add_scatter(x=x, y=[limite] * len(x), name=f"{nome} · {percentual(limite)}",
                                    mode="lines", line=dict(color=cor, dash="dash"))
-        else:
-            tela.caption("Despesa líquida com pessoal do mês dividida pela RCL do mesmo mês. Relação descritiva mensal.")
         figura.update_yaxes(title="Percentual", ticksuffix="%")
     else:
         mensal = modo == "Evolução mensal"
         receita, despesa = ("rcl_mensal", "pessoal_liquido") if mensal else ("rcl", "dtp")
         if not dados[[receita, despesa]].notna().any().any():
-            tela.info("Não há valores para esta série no período selecionado.")
-            return
+            return None
         indices_validos = dados.index[dados[[receita, despesa]].notna().any(axis=1)]
         dados = dados.loc[indices_validos.min():indices_validos.max()]
         x = dados.index.to_timestamp()
@@ -209,5 +224,4 @@ def desenhar_evolucao(graficos, dados, competencia, municipio, modo):
     figura.update_layout(height=285, hovermode="x unified", margin=dict(l=8, r=8, t=8, b=8),
                          legend=dict(orientation="h", y=-0.20, font=dict(size=10)), bargap=0.36)
     enquadrar_grafico(figura, datas=x, identificador=f"{municipio}-{competencia}-{modo}")
-    slug = modo.lower().replace(" ", "_")
-    mostrar_grafico(figura, f"evolucao_{slug}", f"evolucao_{slug}")
+    return figura

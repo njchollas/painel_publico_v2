@@ -7,7 +7,6 @@ from queue import Empty
 from threading import Lock
 from unicodedata import combining, normalize
 
-import altair as alt
 import pandas as pd
 import streamlit as tela
 from kedro.io import DatasetError as ErroDeDados
@@ -94,23 +93,45 @@ def selecionar_filtro(area, rotulo, opcoes, preferencia, padrao, **opcoes_widget
     return area.selectbox(rotulo, opcoes, key=chave_widget, on_change=guardar, **opcoes_widget)
 
 
-def preparar_consulta(codigo=None, competencia=None):
+def preparar_consulta(codigo=None, competencia=None, cidades=None):
     tela.session_state["pedido_coleta"] = (
         codigo or tela.session_state.get("filtro_municipio_selecionado", "4312476"),
         competencia or tela.session_state.get("filtro_competencia_selecionada", COMPETENCIA_INICIAL),
+        cidades,
     )
 
 
-@tela.cache_data(show_spinner=False, max_entries=4)
-def carregar_indice(caminho, modificado_em):
-    return ler_indice(caminho)
+@tela.cache_data(show_spinner=False, max_entries=2)
+def carregar_base(versao, ocultos):
+    indices, avisos = [], []
+    for caminho, modificacao in versao:
+        try:
+            indices.append(ler_indice(caminho) if modificacao is not None else None)
+        except (OSError, ValueError):
+            indices.append(None)
+            avisos.append(f"O índice {caminho.name} está inválido ou não pôde ser lido.")
+    pacote = combinar_indices(*indices, ocultos=ocultos)
+    if not pacote:
+        return None, pd.DataFrame(), avisos
+    apuracao = quadro_indice(pacote.pop("indicadores"))
+    return pacote, apuracao, avisos
 
 
-def dados_da_base(pacote, coletados):
-    indicadores = quadro_indice(pacote["indicadores"]) if pacote else pd.DataFrame()
+def dados_da_base(indicadores, coletados):
     for dados, _, _ in coletados.values():
         indicadores = unir_apuracoes(indicadores, dados)
     return indicadores
+
+
+@tela.cache_data(max_entries=32, show_spinner=False)
+def dados_mensais(dados):
+    return dados[["rcl_mensal", "pessoal_liquido"]].assign(relacao=relacao_mensal(dados))
+
+
+@tela.cache_data(max_entries=32, show_spinner=False)
+def tabela_composicao(parcelas):
+    tabela = parcelas.rename(index=ROTULOS).map(formatar_dinheiro)
+    return tabela.rename_axis("Componente").reset_index(name="Valor em reais")
 
 
 def situacao_fiscal(valor):
@@ -126,18 +147,22 @@ def situacao_fiscal(valor):
 
 
 def secao(rotulo, icone, essencial=False):
-    geracao, padrao = tela.session_state.get("abertura_secoes", (0, None))
+    estado = "abertura_comparacao" if rotulo == "Comparação entre municípios" else "abertura_secoes"
+    geracao, padrao = tela.session_state.get(estado, (0, None))
     aberto = essencial if padrao is None else padrao
     tema = {"Indicadores fiscais": "receita", "Limites de pessoal": "comprometimento",
             "Valores mensais": "despesa", "Evolução histórica": "receita", "Composição": "despesa",
             "Conciliação": "margem", "Comparação entre municípios": "despesa", "Ranking Siconfi": "ranking"}
     return tela.expander(rotulo, icon=icone, expanded=aberto,
-                         key=f"secao_{geracao}_{tema[rotulo]}_{icone.split('/')[1].strip(':')}", on_change="rerun")
+                         key=f"secao_{geracao}_{tema[rotulo]}_{icone.split('/')[1].strip(':')}", on_change="ignore")
 
 
 def controlar_secoes(abertas):
     geracao, _ = tela.session_state.get("abertura_secoes", (0, None))
     tela.session_state["abertura_secoes"] = (geracao + 1, abertas)
+    if not abertas:
+        geracao, _ = tela.session_state.get("abertura_comparacao", (0, None))
+        tela.session_state["abertura_comparacao"] = (geracao + 1, False)
 
 
 @tela.cache_data(show_spinner=False, max_entries=2)
@@ -204,13 +229,16 @@ def consultar_referencias(municipio, competencia):
     return buscar_referencias(municipio, pd.Period(competencia, freq="M"))
 
 
+comparacoes_em_cache = tela.cache_data(max_entries=24, show_spinner=False)(comparacoes_disponiveis)
+
+
 def exibir_conciliacao(dados, municipio, competencia, referencias):
     consultadas = tela.session_state.setdefault("referencias_consultadas", {})
     novas = [linha for (codigo, _), linhas in consultadas.items() if codigo == municipio for linha in linhas]
     if novas:
         referencias = pd.concat([referencias, pd.DataFrame(novas, columns=COLUNAS_REFERENCIAS)], ignore_index=True)
         referencias = referencias.drop_duplicates(["municipio", "competencia", "indicador"], keep="last")
-    comparacoes = comparacoes_disponiveis(dados, municipio, referencias)
+    comparacoes = comparacoes_em_cache(dados, municipio, referencias.loc[referencias["municipio"].eq(municipio)])
     if comparacoes:
         def rotular_periodo(periodo):
             parcial = comparacoes[periodo]["apurado"].isna().any()
@@ -280,7 +308,7 @@ def oferecer_excel(rotulo, arquivo, gerador, *argumentos, principal=False):
         getLogger(__name__).exception("Falha ao carregar o gerador de Excel %s.", gerador)
         tela.warning("Este download em Excel está indisponível. Confira a revisão de planilha.py e a instalação de openpyxl.")
         return
-    tela.download_button(rotulo, gerar(*argumentos), file_name=arquivo,
+    tela.download_button(rotulo, lambda: gerar(*argumentos), file_name=arquivo, on_click="ignore",
                          type="primary" if principal else "secondary", icon=":material/download:",
                          mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
@@ -321,11 +349,11 @@ def iniciar_consulta(cidades, meses, tarefas, estados, indicadores):
 
 @tela.dialog("Configurar coleta pelo Siconfi", width="large", dismissible=False)
 def configurar_coleta(nomes, indicadores, ranking):
-    codigo, competencia = tela.session_state["pedido_coleta"]
+    codigo, competencia, preselecionadas = tela.session_state["pedido_coleta"]
     competencia = pd.Period(competencia, freq="M")
     tela.html(f'<div class="municipio-icf"><strong>{escape(nomes.get(codigo, codigo))}</strong>{selo_icf(codigo, ranking)}</div>')
     cidades = tela.multiselect("Municípios para baixar", ordenar_municipios(nomes, nomes),
-                               default=[codigo] if codigo in nomes else [], max_selections=4,
+                               default=preselecionadas or ([codigo] if codigo in nomes else []), max_selections=4,
                                format_func=lambda item: nome_com_classificacao(item, nomes, ranking))
     opcoes = [12, 24, 36, 60, "Personalizado"]
     quantidade = tela.selectbox("Período da coleta", opcoes, index=1,
@@ -381,7 +409,6 @@ def acompanhar_coleta(indicadores):
                 break
             if tipo == "fim":
                 del tela.session_state["coleta_web"]
-                carregar_indice.clear()
                 tela.rerun()
             elif tipo == "progresso":
                 tela.session_state["progresso_coleta"] = valor
@@ -473,6 +500,8 @@ def preparar_valores(serie, percentual):
 
 
 def desenhar_grafico(dados, percentual=False, referencia=None):
+    import altair as alt
+
     unidade = "Percentual (%)" if percentual else "R$ milhões"
     serie = dados.rename_axis("Competência").reset_index().melt(
         id_vars="Competência", var_name="Série", value_name="Valor"
@@ -504,6 +533,8 @@ def desenhar_grafico(dados, percentual=False, referencia=None):
 
 
 def desenhar_comparacao(valores, percentual, cores):
+    import altair as alt
+
     dados = preparar_valores(valores.dropna().rename("Valor").rename_axis("Município").reset_index(), percentual)
     dados = dados.sort_values("Valor", ascending=False)
     if dados.empty:
@@ -527,41 +558,47 @@ def desenhar_comparacao(valores, percentual, cores):
     )
 
 
-def exibir_comparador(indicadores, municipios, nomes, mes, area_graficos=None, ranking=None):
-    disponiveis = set(indicadores["municipio"])
-    iniciais = [codigo for codigo in municipios if codigo in disponiveis][:2]
-    anteriores = tela.session_state.get("cidades_comparadas", iniciais)
-    selecionaveis = [codigo for codigo in anteriores if codigo in municipios]
-    if tela.session_state.get("filtro_cidades_comparadas") != selecionaveis:
-        tela.session_state["filtro_cidades_comparadas"] = selecionaveis
+@tela.cache_data(max_entries=12, show_spinner=False)
+def preparar_comparacao(selecao, escolhidos, mes, indicador):
+    selecionado = selecao[selecao["competencia"].eq(mes)].set_index("municipio").reindex(escolhidos)
+    serie = selecao.pivot(index="competencia", columns="municipio", values=indicador)
+    if not serie.empty:
+        serie = serie.reindex(pd.period_range(serie.index.min(), serie.index.max(), freq="M"))
+    return selecionado, serie.reindex(columns=escolhidos)
 
-    def guardar_cidades():
-        tela.session_state["cidades_comparadas"] = tela.session_state["filtro_cidades_comparadas"]
 
+def exibir_comparador(indicadores, municipios, nomes, mes, principal, area_graficos, ranking):
+    anterior = tela.session_state.get("referencia_comparacao", principal)
+    escolhidos = tela.session_state.get("filtro_cidades_comparadas", [])
+    desejados = [principal, *(codigo for codigo in escolhidos if codigo not in (anterior, principal) and codigo in municipios)]
+    tela.session_state["referencia_comparacao"] = principal
+    if desejados != escolhidos:
+        tela.session_state["filtro_cidades_comparadas"] = desejados[:4]
     escolhidos = tela.multiselect(
         "Municípios da comparação", municipios, max_selections=4,
         format_func=lambda codigo: nome_com_classificacao(codigo, nomes, ranking),
         placeholder="Digite o nome de um município",
-        filter_mode="fuzzy", key="filtro_cidades_comparadas", on_change=guardar_cidades,
+        filter_mode="fuzzy", key="filtro_cidades_comparadas",
     )
-    if len(escolhidos) < 2:
-        tela.info("Selecione pelo menos dois municípios.")
+    pedido = (tuple(escolhidos), mes)
+    if tela.button("Comparar municípios", disabled=len(escolhidos) < 2):
+        tela.session_state["pedido_comparacao"] = pedido
+    if len(escolhidos) < 2 or tela.session_state.get("pedido_comparacao") != pedido:
         return
-    selecao = indicadores[indicadores["municipio"].isin(escolhidos)].copy()
-    if selecao.empty:
-        tela.info("A coleta ainda não trouxe dados para os municípios selecionados.")
-        return
+    selecao = indicadores[indicadores["municipio"].isin(escolhidos)]
     tela.caption(f"Competência comparada: {formatar_competencia(mes)}")
-    selecionado = selecao[selecao["competencia"].eq(mes)].set_index("municipio").reindex(escolhidos)
     janela = tela.radio("Período dos valores", ["Acumulado de 12 meses", "Parcelas do mês"], horizontal=True)
     colunas = ["rcl", "rcl_ajustada", "dtp", "percentual"] if janela.startswith("Acumulado") else ["rcl_mensal", "pessoal_liquido"]
     indicador = tela.selectbox("Indicador dos gráficos", colunas, index=len(colunas) - 1,
                                format_func=lambda codigo: NOMES_GRAFICO[codigo])
+    selecionado, serie = preparar_comparacao(selecao, escolhidos, mes, indicador)
     nomes_selecionados = [nomes.get(codigo, codigo) for codigo in escolhidos]
     valores_mes = selecionado[indicador].rename(index=lambda codigo: nomes.get(codigo, codigo))
-    faltam = list(valores_mes.index[valores_mes.isna()])
-    if faltam and valores_mes.notna().any():
-        tela.caption(f"Sem valor nessa competência: {', '.join(faltam)}.")
+    faltam = selecionado.index[selecionado[indicador].isna()].tolist()
+    if faltam:
+        tela.caption("Sem valor nessa competência: " + ", ".join(nomes.get(codigo, codigo) for codigo in faltam) + ".")
+        tela.button("Baixar dados pelo Siconfi", key="baixar_comparacao", on_click=preparar_consulta,
+                    args=(faltam[0], str(mes), faltam), disabled=tela.session_state.get("coleta_web") is not None)
     tabela = selecionado[colunas].copy()
     for coluna in colunas:
         tabela[coluna] = tabela[coluna].map(
@@ -569,21 +606,16 @@ def exibir_comparador(indicadores, municipios, nomes, mes, area_graficos=None, r
             if coluna == "percentual" else formatar_dinheiro
         )
     tabela.index = [nomes.get(codigo, f"Município {codigo}") for codigo in tabela.index]
-    serie = selecao.pivot(index="competencia", columns="municipio", values=indicador)
-    serie = serie.reindex(pd.period_range(serie.index.min(), serie.index.max(), freq="M"))
-    serie = serie.reindex(columns=escolhidos).rename(columns=lambda codigo: nomes.get(codigo, codigo))
-    if area_graficos is None:
-        tela.caption("Abra Evolução histórica para visualizar os gráficos comparativos.")
-    else:
-        with area_graficos:
-            tela.markdown(f"**Comparação · {NOMES_GRAFICO[indicador]} em {formatar_competencia(mes)}**")
-            desenhar_comparacao(valores_mes, indicador == "percentual", dict(zip(nomes_selecionados, CORES_GRAFICO)))
-            if serie.notna().any().any():
-                serie.index = serie.index.to_timestamp()
-                desenhar_grafico(serie, indicador == "percentual", mes)
-                tela.caption(f"A linha tracejada marca {formatar_competencia(mes)}. Trechos sem dados ficam em branco.")
-            else:
-                tela.info("O indicador ainda está indisponível na série selecionada.")
+    serie = serie.rename(columns=lambda codigo: nomes.get(codigo, codigo))
+    with area_graficos:
+        tela.markdown(f"**Comparação · {NOMES_GRAFICO[indicador]} em {formatar_competencia(mes)}**")
+        desenhar_comparacao(valores_mes, indicador == "percentual", dict(zip(nomes_selecionados, CORES_GRAFICO)))
+        if serie.notna().any().any():
+            serie.index = serie.index.to_timestamp()
+            desenhar_grafico(serie, indicador == "percentual", mes)
+            tela.caption(f"A linha tracejada marca {formatar_competencia(mes)}. Trechos sem dados ficam em branco.")
+        else:
+            tela.info("O indicador ainda está indisponível na série selecionada.")
     with tela.expander("Ver valores da competência"):
         tela.dataframe(tabela.rename(columns=ROTULOS).rename_axis("Município").reset_index(), hide_index=True)
         tela.caption("A despesa abrange o Poder Executivo. O acumulado exige 12 competências consecutivas.")
@@ -649,16 +681,19 @@ def exibir_painel():
         nomes.update({codigo: f"{nome} (RS)" for codigo, nome in ranking_oficial["cadastro"].items()})
     referencias = pd.DataFrame(columns=COLUNAS_REFERENCIAS)
     cobertura = []
-    indices = []
+    versao = []
     for caminho in (ARQUIVO_SICONFI, INDICE_COLETAS):
         try:
-            indices.append(carregar_indice(caminho, caminho.stat().st_mtime_ns))
+            atributos = caminho.stat()
+            versao.append((caminho, (atributos.st_mtime_ns, atributos.st_size)))
         except FileNotFoundError:
-            indices.append(None)
-        except (OSError, ValueError):
-            indices.append(None)
-            tela.sidebar.warning(f"O índice {caminho.name} está inválido ou não pôde ser lido.")
-    pacote = combinar_indices(*indices, ocultos=tela.session_state.get("coletas_ocultas", ()))
+            versao.append((caminho, None))
+        except OSError:
+            versao.append((caminho, None))
+            tela.sidebar.warning(f"O índice {caminho.name} não pôde ser lido.")
+    pacote, apuracao_base, avisos = carregar_base(tuple(versao), tuple(sorted(tela.session_state.get("coletas_ocultas", ()))))
+    for aviso in avisos:
+        tela.sidebar.warning(aviso)
     if pacote:
         nomes.update(pacote["nomes"])
         if pacote["referencias"]:
@@ -671,7 +706,7 @@ def exibir_painel():
     fonte = tela.sidebar.selectbox("Origem dos dados", origens) if len(origens) > 1 else origens[0]
     data_coleta = None
     if fonte != "Arquivos enviados":
-        indicadores = dados_da_base(pacote, coletados)
+        indicadores = dados_da_base(apuracao_base, coletados)
         if pacote:
             cobertura = pacote["cobertura"]
             data_coleta = pd.Timestamp(pacote["coletado_em"]).tz_convert("America/Sao_Paulo")
@@ -725,7 +760,7 @@ def exibir_painel():
     if atualizacao is not None:
         contexto += f" · Atualizado em {atualizacao:%d/%m/%Y às %H:%M} (Brasília)"
     tela.caption(contexto)
-    apuracoes_coleta = dados_da_base(pacote, coletados) if fonte == "Arquivos enviados" else indicadores
+    apuracoes_coleta = dados_da_base(apuracao_base, coletados) if fonte == "Arquivos enviados" else indicadores
     if tela.session_state.get("coleta_web") is not None or tela.session_state.get("estados_coleta"):
         acompanhar_coleta(apuracoes_coleta)
     if tela.session_state.get("pedido_coleta") and tela.session_state.get("coleta_web") is None:
@@ -751,7 +786,7 @@ def exibir_painel():
                     type="primary", disabled=tela.session_state.get("coleta_web") is not None)
     comprometimento = selecionado["percentual"]
     indicadores_fiscais = secao("Indicadores fiscais", ":material/monitoring:", essencial=True)
-    if indicadores_fiscais.open and selecionado[["rcl", "dtp"]].notna().any():
+    if selecionado[["rcl", "dtp"]].notna().any():
         with indicadores_fiscais:
             tela.caption(f"Acumulado de {formatar_competencia(competencia - 11)} a {formatar_competencia(competencia)}")
             colunas = tela.container(key="cartoes_fiscais").columns(4)
@@ -777,76 +812,67 @@ def exibir_painel():
                               delta=f"{formatar_numero(distancia)} p.p.",
                               delta_color="off", help=f"{moeda(saldo)}. Valor negativo indica excesso.", border=True)
     limites = secao("Limites de pessoal", ":material/balance:")
-    if limites.open:
-        with limites:
-            exibir_limites(comprometimento)
+    with limites:
+        exibir_limites(comprometimento)
     valores_mensais = secao("Valores mensais", ":material/calendar_month:")
-    if valores_mensais.open:
-        with valores_mensais:
-            mensal = dados[["rcl_mensal", "pessoal_liquido"]].assign(relacao=relacao_mensal(dados))
-            for coluna, (campo, titulo, formato) in zip(tela.columns(3), [
-                ("rcl_mensal", "RCL do mês", moeda), ("pessoal_liquido", "DLP do mês", moeda),
-                ("relacao", "Relação mensal DLP / RCL", percentual),
-            ]):
-                valor = mensal.at[competencia, campo]
-                if pd.isna(valor):
-                    continue
-                coluna.metric(titulo, formato(valor), border=True)
-                with coluna.popover("Variações"):
-                    for rotulo, anterior in [("Mês anterior", competencia - 1), ("Mesmo mês do ano anterior", competencia - 12)]:
-                        mostrar = "Não disponível"
-                        if anterior in mensal.index and pd.notna(valor) and pd.notna(mensal.at[anterior, campo]):
-                            diferenca = valor - mensal.at[anterior, campo]
-                            mostrar = f"{formatar_numero(diferenca)} p.p." if campo == "relacao" else moeda(diferenca)
-                        tela.caption(f"{rotulo}: {mostrar}")
-            tela.caption("A relação mensal não representa o limite fiscal de 12 meses.")
-            if selecionado[["rcl", "dtp"]].isna().any():
-                publicados = referencias.loc[
-                    referencias["municipio"].eq(municipio) & referencias["competencia"].eq(str(competencia))
-                    & referencias["indicador"].isin(["rcl", "rcl_ajustada", "dtp"])
-                ]
-                if not publicados.empty:
-                    with tela.expander("Valores oficiais publicados para a competência"):
-                        tela.dataframe(publicados.assign(
-                            Indicador=publicados["indicador"].map(ROTULOS),
-                            Valor=publicados["valor"].map(formatar_dinheiro),
-                        )[["Indicador", "Valor", "origem"]].rename(columns={"origem": "Fonte"}), hide_index=True)
+    with valores_mensais:
+        mensal = dados_mensais(dados)
+        for coluna, (campo, titulo, formato) in zip(tela.columns(3), [
+            ("rcl_mensal", "RCL do mês", moeda), ("pessoal_liquido", "DLP do mês", moeda),
+            ("relacao", "Relação mensal DLP / RCL", percentual),
+        ]):
+            valor = mensal.at[competencia, campo]
+            if pd.isna(valor):
+                continue
+            coluna.metric(titulo, formato(valor), border=True)
+            with coluna.popover("Variações"):
+                for rotulo, anterior in [("Mês anterior", competencia - 1), ("Mesmo mês do ano anterior", competencia - 12)]:
+                    mostrar = "Não disponível"
+                    if anterior in mensal.index and pd.notna(valor) and pd.notna(mensal.at[anterior, campo]):
+                        diferenca = valor - mensal.at[anterior, campo]
+                        mostrar = f"{formatar_numero(diferenca)} p.p." if campo == "relacao" else moeda(diferenca)
+                    tela.caption(f"{rotulo}: {mostrar}")
+        tela.caption("A relação mensal não representa o limite fiscal de 12 meses.")
+        if selecionado[["rcl", "dtp"]].isna().any():
+            publicados = referencias.loc[
+                referencias["municipio"].eq(municipio) & referencias["competencia"].eq(str(competencia))
+                & referencias["indicador"].isin(["rcl", "rcl_ajustada", "dtp"])
+            ]
+            if not publicados.empty:
+                with tela.expander("Valores oficiais publicados para a competência"):
+                    tela.dataframe(publicados.assign(
+                        Indicador=publicados["indicador"].map(ROTULOS),
+                        Valor=publicados["valor"].map(formatar_dinheiro),
+                    )[["Indicador", "Valor", "origem"]].rename(columns={"origem": "Fonte"}), hide_index=True)
     evolucao = secao("Evolução histórica", ":material/stacked_line_chart:")
-    area_graficos = None
-    if evolucao.open:
-        with evolucao:
-            exibir_evolucao(dados, competencia, municipio)
-            area_graficos = tela.container()
+    with evolucao:
+        exibir_evolucao(dados, competencia, municipio)
+        area_graficos = tela.container()
     composicao = secao("Composição", ":material/table_chart:")
-    if composicao.open:
-        with composicao:
-            campos = ["receitas_correntes", "deducoes_receita", "rcl_mensal",
-                      "pessoal_bruto", "terceirizacao", "deducoes_pessoal", "indenizacoes",
-                      "inativos_vinculados", "agentes_vinculados", "pessoal_liquido",
-                      "restos_considerados"]
-            tabela = selecionado[campos].rename(index=ROTULOS).map(formatar_dinheiro)
-            tela.dataframe(tabela.rename_axis("Componente").reset_index(name="Valor em reais"), hide_index=True)
-            tela.caption(
-                "A apuração usa os movimentos de crédito e débito e os filtros de conta, natureza, poder e fonte. "
-                "Os restos a pagar consideram os cancelamentos vinculados à inscrição de dezembro na MSC."
-            )
+    with composicao:
+        campos = ["receitas_correntes", "deducoes_receita", "rcl_mensal",
+                  "pessoal_bruto", "terceirizacao", "deducoes_pessoal", "indenizacoes",
+                  "inativos_vinculados", "agentes_vinculados", "pessoal_liquido",
+                  "restos_considerados"]
+        tela.dataframe(tabela_composicao(selecionado[campos]), hide_index=True)
+        tela.caption(
+            "A apuração usa os movimentos de crédito e débito e os filtros de conta, natureza, poder e fonte. "
+            "Os restos a pagar consideram os cancelamentos vinculados à inscrição de dezembro na MSC."
+        )
     if pagina == "Exportação de dados":
         with tela.sidebar:
             exportacao = dados.reset_index().rename(columns=ROTULOS).to_csv(index=False, sep=";", decimal=",")
             tela.download_button("Baixar dados da apuração (CSV)", exportacao.encode("utf-8-sig"),
-                                 file_name=f"apuracao_{municipio}.csv", mime="text/csv")
+                                 file_name=f"apuracao_{municipio}.csv", mime="text/csv", on_click="ignore")
             tela.caption("Use Baixar Excel no cabeçalho para exportar a planilha com fórmulas.")
     conciliacao = secao("Conciliação", ":material/fact_check:")
-    if conciliacao.open:
-        with conciliacao:
-            exibir_conciliacao(dados, municipio, competencia, referencias)
+    with conciliacao:
+        exibir_conciliacao(dados, municipio, competencia, referencias)
     comparacao = secao("Comparação entre municípios", ":material/compare_arrows:")
-    if comparacao.open:
-        with comparacao:
-            exibir_comparador(indicadores, municipios, nomes, competencia, area_graficos, ranking_oficial)
+    with comparacao:
+        exibir_comparador(indicadores, municipios, nomes, competencia, municipio, area_graficos, ranking_oficial)
     ranking = secao("Ranking Siconfi", ":material/workspace_premium:")
-    if ranking.open:
-        with ranking:
-            exibir_ranking(municipio, nomes, ranking_oficial)
+    with ranking:
+        exibir_ranking(municipio, nomes, ranking_oficial)
 
 exibir_painel()
