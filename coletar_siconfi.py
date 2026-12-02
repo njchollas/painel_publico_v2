@@ -9,6 +9,7 @@ from requests import RequestException
 
 from src.painel_fiscal_siconfi.fluxos.fiscal.fluxo import calcular_indicadores
 from src.painel_fiscal_siconfi import siconfi
+from src.painel_fiscal_siconfi.base_web import unir_apuracoes, unir_cobertura
 from src.painel_fiscal_siconfi.siconfi import PILOTO, buscar_matrizes, buscar_referencias, listar_municipios_rs
 
 
@@ -33,9 +34,12 @@ def atualizar_pacote(nomes, competencias):
         coletado_em=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         nomes={**anteriores.get("nomes", {}), **nomes},
     )
-    for grupo, novos in [("cobertura", cobertura), ("referencias", referencias), ("indicadores", apuracao)]:
-        mantidos = [linha for linha in anteriores.get(grupo, []) if linha["municipio"] not in nomes]
-        pacote[grupo] = mantidos + novos
+    pacote["cobertura"] = unir_cobertura(anteriores.get("cobertura", []), cobertura)
+    publicados = {(linha["municipio"], linha["competencia"], linha["indicador"]): linha
+                  for linha in [*anteriores.get("referencias", []), *referencias]}
+    pacote["referencias"] = list(publicados.values())
+    consolidado = unir_apuracoes(pd.DataFrame(anteriores.get("indicadores", [])), pd.DataFrame(apuracao))
+    pacote["indicadores"] = json.loads(consolidado.to_json(orient="records"))
     temporario = DESTINO.with_suffix(".temporario")
     temporario.write_text(json.dumps(pacote, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     temporario.replace(DESTINO)

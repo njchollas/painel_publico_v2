@@ -37,6 +37,7 @@ class ColetaWeb:
                             arquivos.append((f"Siconfi {cidade} {mes}", matriz))
                     verificar_cancelamento()
                     if not arquivos:
+                        self.eventos.put(("cobertura", cobertura))
                         self.eventos.put(("aviso", f"Sem matrizes disponíveis para {nome} na janela selecionada."))
                         continue
                     self.eventos.put(("progresso", ((inicio + len(meses)) / total, f"{nome} · Apurando indicadores")))
@@ -48,6 +49,8 @@ class ColetaWeb:
                     verificar_cancelamento()
                     self.eventos.put(("resultado", (cidade, (apuracao, cobertura, referencias))))
                 except RequestException as erro:
+                    if not arquivos or len(cobertura) < len(meses):
+                        self.eventos.put(("conexao", (cidade, str(mes))))
                     if erro.response is not None and erro.response.status_code == 429:
                         self.eventos.put(("aviso", f"O Siconfi limitou as consultas em {nome}. Tente as cidades pendentes mais tarde."))
                         break

@@ -1,1 +1,8 @@
-.
+altair>=5.4,<7
+kedro>=1.4,<2
+openpyxl>=3.1.5,<4
+pandas>=2.2,<4
+plotly>=6,<7
+requests>=2.32.4,<3
+streamlit>=1.66,<2
+urllib3>=2,<3
