@@ -1,6 +1,7 @@
 from pathlib import Path
 from datetime import date
 import json
+from queue import Empty
 from threading import Lock
 from unicodedata import combining, normalize
 
@@ -12,8 +13,10 @@ from requests import RequestException as ErroDeConsulta
 
 from src.painel_fiscal_siconfi.fluxos.fiscal.fluxo import calcular_indicadores
 from src.painel_fiscal_siconfi.conciliacao import comparar_publicados
+from src.painel_fiscal_siconfi.coleta_web import ColetaWeb
 from src.painel_fiscal_siconfi.planilha import gerar_planilha, gerar_planilha_comparativa
-from src.painel_fiscal_siconfi.siconfi import PILOTO, buscar_matriz, buscar_referencias, listar_municipios_rs
+from src.painel_fiscal_siconfi.siconfi import PILOTO, listar_municipios_rs
+from src.painel_fiscal_siconfi.visualizacao import exibir_evolucao, exibir_limites, moeda, percentual, relacao_mensal
 
 
 ARQUIVO_SICONFI = Path(__file__).with_name("dados_siconfi.json")
@@ -27,12 +30,11 @@ NOMES_GRAFICO = {
     "pessoal_liquido": "DLP do mês",
 }
 COLUNAS_REFERENCIAS = ["municipio", "competencia", "indicador", "valor", "origem"]
-LEGENDAS_GRAFICO = {
-    "RCL do mês": "Receita Corrente Líquida (RCL) do mês",
-    "RCL acumulada": "Receita Corrente Líquida (RCL) acumulada",
-    "DLP do mês": "Despesa Líquida com Pessoal (DLP) do mês",
-    "DTP acumulada": "Despesa Total com Pessoal (DTP) acumulada",
-    "Despesa com pessoal / RCL ajustada": "Despesa Total com Pessoal (DTP) / Receita Corrente Líquida (RCL) ajustada",
+ICONES_PAGINAS = {
+    "Visão geral": "◈", "Evolução histórica": "↗", "Composição": "▤",
+    "Comparação entre municípios": "⇄", "Conciliação": "≋", "Ranking Siconfi": "☆",
+    "Base de dados": "▦", "Atualização pelo Siconfi": "↻", "Importação de arquivos": "↑",
+    "Exportação de dados": "↓", "Metodologia": "≡",
 }
 ROTULOS = {
     "rcl": "Receita Corrente Líquida",
@@ -91,6 +93,7 @@ def trava_coleta():
 
 
 def coletar_na_sessao(cadastro):
+    ativa = tela.session_state.get("coleta_web") is not None
     with tela.expander("Baixar dados pelo Siconfi", expanded=True):
         with tela.form("consulta_siconfi"):
             cidades = tela.multiselect("Municípios para baixar", ordenar_municipios(cadastro, cadastro),
@@ -100,7 +103,7 @@ def coletar_na_sessao(cadastro):
             data = tela.date_input("Mês final da consulta", value=ultimo_mes, max_value=ultimo_mes, format="DD/MM/YYYY",
                                    help="Qualquer dia do mês seleciona a mesma competência.")
             quantidade = tela.selectbox("Quantidade de meses", [1, 6, 12, 18, 24], index=2)
-            enviar = tela.form_submit_button("Baixar e apurar")
+            enviar = tela.form_submit_button("Baixar e apurar", disabled=ativa)
         tela.caption("Selecione até quatro municípios para o mesmo período. Os dados ficam nesta sessão e podem ser exportados em CSV ou Excel.")
         if not enviar:
             return
@@ -113,53 +116,68 @@ def coletar_na_sessao(cadastro):
             return
         fim = pd.Period(data, freq="M")
         meses = pd.period_range(end=fim, periods=quantidade, freq="M")
-        barra = tela.progress(0.0, text="Preparando a consulta…")
         try:
-            for ordem, cidade in enumerate(cidades, 1):
-                nome = cadastro[cidade]
-                try:
-                    coletar_municipio(cidade, nome, meses, barra, ordem, len(cidades))
-                except (ErroDeConsulta, ErroDeDados, ValueError) as erro:
-                    resposta = getattr(erro, "response", None)
-                    if resposta is not None and resposta.status_code == 429:
-                        tela.error(f"O Siconfi limitou as consultas em {nome}. Os resultados já apurados estão na sessão. "
-                                   "Aguarde e selecione as cidades pendentes para tentar novamente.")
-                        break
-                    tela.error(f"A consulta de {nome} falhou: {erro}")
-        finally:
+            coleta = ColetaWeb({codigo: cadastro[codigo] for codigo in cidades}, meses, trava)
+            coleta.trabalho.start()
+        except RuntimeError:
             trava.release()
-            barra.empty()
+            tela.error("Não foi possível iniciar a coleta.")
+            return
+        tela.session_state["coleta_web"] = coleta
+        tela.session_state["progresso_coleta"] = (0.0, "Preparando a consulta…")
+        tela.session_state["avisos_coleta"] = []
+        tela.rerun()
 
 
-def coletar_municipio(cidade, nome, meses, barra, ordem, total):
-    arquivos, cobertura = [], []
-    etapas = len(meses) + 1
-    inicio = (ordem - 1) * etapas
-    for posicao, mes in enumerate(meses, 1):
-        barra.progress((inicio + posicao - 1) / (total * etapas),
-                       text=f"{ordem}/{total} · {nome} · Consultando {mes:%m/%Y} ({posicao}/{len(meses)})…")
-        matriz = buscar_matriz(cidade, mes)
-        cobertura.append({"municipio": cidade, "competencia": str(mes), "disponivel": matriz is not None})
-        if matriz is not None:
-            arquivos.append((f"Siconfi {cidade} {mes}", matriz))
-    if not arquivos:
-        tela.warning(f"O Siconfi não retornou matrizes de {nome} para a janela informada.")
+@tela.fragment(run_every=1)
+def acompanhar_coleta():
+    coleta = tela.session_state.get("coleta_web")
+    avisos = tela.session_state.setdefault("avisos_coleta", [])
+    if coleta is not None:
+        while True:
+            try:
+                tipo, valor = coleta.eventos.get_nowait()
+            except Empty:
+                break
+            if tipo == "fim":
+                del tela.session_state["coleta_web"]
+                tela.rerun()
+            elif tipo == "progresso":
+                tela.session_state["progresso_coleta"] = valor
+            elif tipo == "resultado":
+                codigo, dados = valor
+                tela.session_state.setdefault("consultas_siconfi", {})[codigo] = dados
+                tela.session_state.setdefault("atualizacoes_sessao", {})[codigo] = pd.Timestamp.now(tz="America/Sao_Paulo")
+            else:
+                avisos.append((tipo, valor))
+        progresso, mensagem = tela.session_state["progresso_coleta"]
+        tela.progress(progresso, text=mensagem)
+        if tela.button("Cancelar coleta", disabled=coleta.cancelamento.is_set()):
+            coleta.cancelamento.set()
+        if coleta.cancelamento.is_set():
+            tela.caption("Cancelamento solicitado. A requisição em curso pode levar alguns segundos para terminar.")
+    for tipo, mensagem in avisos:
+        (tela.success if tipo == "sucesso" else tela.warning)(mensagem)
+
+
+def gerenciar_downloads(nomes):
+    tela.subheader("Dados baixados nesta sessão")
+    dados = tela.session_state.get("consultas_siconfi", {})
+    if not dados:
+        tela.info("Nenhum município foi baixado nesta sessão.")
         return
-    barra.progress((inicio + len(meses)) / (total * etapas),
-                   text=f"{ordem}/{total} · {nome} · Apurando e buscando o demonstrativo do mês final…")
-    apuracao = processar(tuple(arquivos))
-    coletados = tela.session_state.setdefault("consultas_siconfi", {})
-    coletados[cidade] = (apuracao, cobertura, [])
-    tela.success(f"{len(arquivos)} de {len(meses)} competências carregadas para {nome}.")
-    try:
-        referencias = buscar_referencias(cidade, meses[-1])
-    except (ErroDeConsulta, ValueError) as erro:
-        resposta = getattr(erro, "response", None)
-        if resposta is not None and resposta.status_code == 429:
-            raise
-        tela.warning(f"A consulta ao RREO ou RGF do mês final falhou para {nome}.")
-    else:
-        coletados[cidade] = (apuracao, cobertura, referencias)
+    apagar = tela.multiselect("Municípios para excluir da sessão", list(dados),
+                              format_func=lambda codigo: nomes.get(codigo, codigo))
+    ativo = tela.session_state.get("coleta_web") is not None
+    if ativo:
+        tela.caption("Aguarde a coleta terminar ou cancele-a para excluir os resultados.")
+    if tela.button("Excluir dados selecionados", disabled=not apagar or ativo):
+        for codigo in apagar:
+            del dados[codigo]
+            tela.session_state.get("atualizacoes_sessao", {}).pop(codigo, None)
+        tela.session_state["aviso_exclusao"] = f"Dados da sessão excluídos para {len(apagar)} município(s)."
+        tela.rerun()
+    tela.caption("A exclusão afeta apenas esta sessão. A base pública e os arquivos já exportados permanecem disponíveis.")
 
 
 def preparar_valores(serie, percentual):
@@ -177,25 +195,18 @@ def preparar_valores(serie, percentual):
     return serie
 
 
-def desenhar_grafico(dados, percentual=False, referencia=None, legendas=None):
+def desenhar_grafico(dados, percentual=False, referencia=None):
     unidade = "Percentual (%)" if percentual else "R$ milhões"
     serie = dados.rename_axis("Competência").reset_index().melt(
         id_vars="Competência", var_name="Série", value_name="Valor"
     )
     serie["Mês"] = serie["Competência"].dt.strftime("%m/%Y")
     serie = preparar_valores(serie, percentual)
-    expressao_legenda = "datum.label"
-    for sigla, descricao in (legendas or {}).items():
-        nome_curto = json.dumps(sigla, ensure_ascii=False)
-        nome_completo = json.dumps(descricao, ensure_ascii=False)
-        expressao_legenda = f"datum.label === {nome_curto} ? {nome_completo} : ({expressao_legenda})"
     base = alt.Chart(serie).encode(
         x=alt.X("Competência:T", axis=alt.Axis(format="%m/%y", tickCount=min(len(dados), 8), grid=False), title=None),
         y=alt.Y("Valor:Q", title=unidade, scale=alt.Scale(zero=True), axis=alt.Axis(tickCount=5)),
         color=alt.Color("Série:N", scale=alt.Scale(domain=list(dados.columns), range=CORES_GRAFICO),
-                        legend=alt.Legend(orient="top", title=None, labelLimit=520,
-                                          columns=1 if legendas else 2, symbolSize=90,
-                                          labelExpr=expressao_legenda)),
+                        legend=alt.Legend(orient="top", title=None, labelLimit=240, columns=2, symbolSize=90)),
         tooltip=[alt.Tooltip("Série:N", title="Série"), "Mês:N", alt.Tooltip("Total:N", title="Valor")],
     )
     linhas = base.mark_line(strokeWidth=2.5, invalid="break-paths-show-domains")
@@ -302,11 +313,39 @@ def exibir_comparador(indicadores, municipios, nomes):
 
 
 def exibir_painel():
-    tela.set_page_config(page_title="Painel Fiscal Municipal 2.0", layout="wide")
-    tela.title("Painel Fiscal Municipal 2.0")
-    tela.write("Veja a receita do município e quanto dela é comprometido com pessoal.")
-    fonte = tela.sidebar.radio("Origem dos dados", ["Base já coletada", "Consultar Siconfi agora", "Arquivos enviados"])
-    nomes = dict(PILOTO)
+    tela.set_page_config(page_title="Painel Fiscal Municipal 3.0", layout="wide")
+    estilo = Path(__file__).with_name("estilos.css")
+    tela.html(estilo)
+    tela.title("Painel Fiscal Municipal")
+    tela.caption("Inteligência de dados e contabilidade pública")
+    grupo = tela.sidebar.radio("Navegação", ["Análise fiscal", "Gerenciamento"])
+    if grupo == "Análise fiscal":
+        paginas = ["Visão geral", "Evolução histórica", "Composição", "Comparação entre municípios",
+                   "Conciliação", "Ranking Siconfi"]
+    else:
+        paginas = ["Base de dados", "Atualização pelo Siconfi", "Importação de arquivos",
+                   "Exportação de dados", "Metodologia"]
+    pagina = tela.sidebar.radio(grupo, paginas, key=f"pagina_{grupo}",
+                               format_func=lambda nome: f"{ICONES_PAGINAS[nome]}  {nome}")
+    if pagina == "Ranking Siconfi":
+        tela.header("Destaques gaúchos no Ranking Siconfi")
+        tela.caption("Edição 2026 · dados do exercício de 2025 · melhor desempenho nacional entre municípios abaixo de 100 mil habitantes")
+        for coluna, nome in zip(tela.columns(2), ["Capitão", "Morro Reuter"]):
+            coluna.metric(nome, "100%", "1º lugar · empate", delta_color="off", border=True)
+        tela.write("O indicador avalia a qualidade e a consistência das informações contábeis e fiscais enviadas ao Tesouro Nacional.")
+        tela.link_button("Ver a classificação completa", "https://ranking-municipios.tesouro.gov.br/ranking_municipios")
+        tela.caption("[Premiação oficial de 2026](https://ranking-municipios.tesouro.gov.br/premio)")
+        return
+    if pagina == "Metodologia":
+        tela.header("Metodologia")
+        tela.write("A apuração usa a MSC e o fluxo fiscal do Kedro. A RCL e a DTP abrangem 12 competências consecutivas. "
+                   "O percentual legal usa a RCL ajustada. A DTP considera os restos a pagar não processados e os cancelamentos vinculados.")
+        tela.write("A despesa é do Poder Executivo municipal. A relação mensal usa as parcelas do mês e é descritiva. "
+                   "A página de conciliação compara a apuração com o RREO e o RGF disponíveis.")
+        tela.caption("[Documentação do Siconfi](https://apidatalake.tesouro.gov.br/docs/siconfi/) · "
+                     "[Lei de Responsabilidade Fiscal](https://www.planalto.gov.br/ccivil_03/leis/lcp/lcp101.htm)")
+        return
+    nomes = {**PILOTO, **tela.session_state.get("cadastro_siconfi", {})}
     referencias = pd.DataFrame(columns=COLUNAS_REFERENCIAS)
     cobertura = []
     if ARQUIVO_SICONFI.is_file():
@@ -316,19 +355,53 @@ def exibir_painel():
             referencias = pd.DataFrame(pacote["referencias"])
     else:
         pacote = None
-    if fonte != "Arquivos enviados":
-        if fonte == "Consultar Siconfi agora":
+    if pagina == "Atualização pelo Siconfi":
+        tela.header("Atualização pelo Siconfi")
+        if tela.session_state.get("coleta_web") is not None:
+            acompanhar_coleta()
+            return
+        try:
+            cadastro = consultar_cadastro()
+        except (ErroDeConsulta, ValueError):
+            tela.warning("O cadastro de municípios do Siconfi está indisponível no momento.")
+        else:
+            tela.session_state["cadastro_siconfi"] = cadastro
+            coletar_na_sessao(cadastro)
+        acompanhar_coleta()
+        return
+    if tela.session_state.get("coleta_web") is not None:
+        acompanhar_coleta()
+    if pagina == "Base de dados":
+        tela.header("Base de dados")
+        if pacote:
+            tela.caption(f"Base compartilhada · {len(pacote['nomes'])} município(s) no arquivo dados_siconfi.json")
+        mensagem = tela.session_state.pop("aviso_exclusao", None)
+        if mensagem:
+            tela.success(mensagem)
+        gerenciar_downloads(nomes)
+        return
+    if pagina == "Importação de arquivos":
+        tela.header("Importação de arquivos MSC")
+        enviados = tela.file_uploader("Selecione os CSVs mensais da MSC", type="csv", accept_multiple_files=True)
+        if enviados and tela.button("Apurar arquivos importados"):
+            arquivos = tuple((arquivo.name, arquivo.getvalue()) for arquivo in enviados)
             try:
-                cadastro = consultar_cadastro()
-            except (ErroDeConsulta, ValueError):
-                tela.warning("O cadastro de municípios do Siconfi está indisponível no momento.")
-            else:
-                nomes.update(cadastro)
-                coletar_na_sessao(cadastro)
-        coletados = tela.session_state.get("consultas_siconfi", {}) if fonte == "Consultar Siconfi agora" else {}
+                tela.session_state["indicadores_importados"] = processar(arquivos)
+                tela.session_state["atualizacao_importacao"] = pd.Timestamp.now(tz="America/Sao_Paulo")
+            except (ValueError, ErroDeDados) as erro:
+                tela.error(str(erro.__cause__ or erro))
+        if "indicadores_importados" in tela.session_state:
+            tela.success("Arquivos apurados. Selecione Arquivos enviados na origem dos dados da análise fiscal.")
+        return
+    origens = ["Base Siconfi e dados da sessão"]
+    if "indicadores_importados" in tela.session_state:
+        origens.append("Arquivos enviados")
+    fonte = tela.sidebar.selectbox("Origem dos dados", origens) if len(origens) > 1 else origens[0]
+    data_coleta = None
+    if fonte != "Arquivos enviados":
+        coletados = tela.session_state.get("consultas_siconfi", {})
         if pacote is None and not coletados:
-            if fonte == "Base já coletada":
-                tela.info("Execute a coleta do Siconfi para carregar a demonstração.")
+            tela.info("Use Atualização pelo Siconfi ou Importação de arquivos para carregar a base.")
             return
         indicadores = pd.DataFrame(pacote["indicadores"]) if pacote else pd.DataFrame()
         if pacote:
@@ -357,28 +430,16 @@ def exibir_painel():
             tela.info("Nenhuma matriz disponível nas competências coletadas.")
             return
     else:
-        enviados = tela.sidebar.file_uploader(
-            "Selecione os CSVs mensais da MSC", type="csv", accept_multiple_files=True,
-            help="Você pode enviar arquivos de vários municípios e competências juntos.",
-        )
-        arquivos = tuple((arquivo.name, arquivo.getvalue()) for arquivo in enviados)
-        if not arquivos:
-            tela.info("Selecione os CSVs mensais da Matriz de Saldos Contábeis para visualizar a apuração.")
-            return
-        try:
-            indicadores = processar(arquivos)
-        except (ValueError, ErroDeDados) as erro:
-            tela.error(str(erro.__cause__ or erro))
-            return
+        indicadores = tela.session_state["indicadores_importados"].copy()
         municipios = indicadores["municipio"].unique()
     municipios = ordenar_municipios(municipios, nomes)
     for parcela, cobertura_parcela in [("rcl_mensal", "cobertura_receita"), ("pessoal_liquido", "cobertura_pessoal")]:
         indicadores[parcela] = indicadores[parcela].where(indicadores[cobertura_parcela].eq(True))
-    modo = tela.sidebar.radio("Visualização", ["Município", "Comparar municípios"])
-    if modo == "Comparar municípios":
+    if pagina == "Comparação entre municípios":
         exibir_comparador(indicadores, municipios, nomes)
         return
-    municipio = tela.sidebar.selectbox(
+    filtro_municipio, filtro_mes = tela.columns([2, 1])
+    municipio = filtro_municipio.selectbox(
         "Município", municipios,
         index=municipios.index("4312476") if "4312476" in municipios else 0,
         format_func=lambda codigo: nomes.get(codigo, f"Município {codigo}"),
@@ -393,7 +454,7 @@ def exibir_painel():
     if not competencias:
         tela.info("Ainda não há competências disponíveis nesta base.")
         return
-    competencia = pd.Period(tela.sidebar.selectbox(
+    competencia = pd.Period(filtro_mes.selectbox(
         "Mês de referência", competencias,
         format_func=lambda mes: pd.Period(mes).strftime("%m/%Y"), key="mes_individual",
     ), freq="M")
@@ -403,34 +464,54 @@ def exibir_painel():
     tela.header(nomes.get(municipio, f"Município {municipio}"))
     if pd.isna(selecionado["receitas_correntes"]):
         tela.info(f"Este município não tem uma matriz disponível em {competencia:%m/%Y}. O mês selecionado foi mantido.")
-    tela.caption(f"Fonte: Matriz de Saldos Contábeis · referência {competencia:%m/%Y} · despesa do Poder Executivo")
-    tela.caption("Painel acadêmico com apuração própria. Consulte a aba Conciliação para comparar com os demonstrativos publicados.")
+    atualizacao = tela.session_state.get("atualizacoes_sessao", {}).get(municipio, data_coleta)
+    origem = "CSV da MSC" if fonte == "Arquivos enviados" else "MSC · Siconfi"
+    if fonte == "Arquivos enviados":
+        atualizacao = tela.session_state.get("atualizacao_importacao")
+    contexto = f"{competencia:%m/%Y} · {origem} · Poder Executivo municipal"
+    if atualizacao is not None:
+        contexto += f" · Atualizado em {atualizacao:%d/%m/%Y às %H:%M} (Brasília)"
+    tela.caption(contexto)
     plano = gerar_planilha(dados, municipio, nomes.get(municipio, f"Município {municipio}"), competencia)
     tela.download_button("Baixar Excel com fórmulas", plano, file_name=f"painel_{municipio}.xlsx",
                          mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    resumo, evolucao, composicao, conciliacao = tela.tabs(
-        ["Indicadores", "Evolução", "Composição", "Conciliação"]
-    )
-    with resumo:
-        tela.subheader("Indicadores dos últimos 12 meses")
-        receita, despesa, proporcao = tela.columns(3)
-        receita.metric("Receita Corrente Líquida", formatar_dinheiro(selecionado["rcl"]))
-        despesa.metric("Despesa Total com Pessoal", formatar_dinheiro(selecionado["dtp"]))
-        percentual = selecionado["percentual"]
-        proporcao.metric(
-            "Receita ajustada comprometida com pessoal",
-            "Indisponível" if pd.isna(percentual) else f"{formatar_numero(percentual)}%",
-        )
-        tela.caption(f"Receita ajustada usada para o percentual: {formatar_dinheiro(selecionado['rcl_ajustada'])}.")
+    if pagina == "Visão geral":
+        tela.subheader("Indicadores de 12 meses")
+        tela.caption(f"Janela de {competencia - 11:%m/%Y} a {competencia:%m/%Y}")
+        receita, despesa, proporcao, margem = tela.columns(4)
+        ajustada = selecionado["rcl_ajustada"]
+        comprometimento = selecionado["percentual"]
+        distancia = 54 - comprometimento
+        saldo = ajustada * distancia / 100
+        receita.metric("Receita Corrente Líquida", moeda(selecionado["rcl"], True),
+                       help=f"RCL: {moeda(selecionado['rcl'])}. RCL ajustada: {moeda(ajustada)}.", border=True)
+        receita.caption(f"RCL ajustada: {moeda(ajustada, True)}")
+        despesa.metric("Despesa Total com Pessoal", moeda(selecionado["dtp"], True),
+                       help=moeda(selecionado["dtp"]), border=True)
+        proporcao.metric("Comprometimento da RCL ajustada", percentual(comprometimento), border=True)
+        margem.metric("Margem até o limite máximo", moeda(saldo, True),
+                      delta=f"{formatar_numero(distancia)} p.p." if pd.notna(distancia) else None,
+                      delta_color="off", help=f"{moeda(saldo)}. Valor negativo indica excesso.", border=True)
+        exibir_limites(comprometimento)
         if selecionado[["rcl", "dtp"]].isna().any():
             janela = dados.reindex(pd.period_range(end=competencia, periods=12, freq="M"))
             quantidade = janela["receitas_correntes"].notna().sum()
             tela.info(f"A janela até {competencia:%m/%Y} tem {quantidade} de 12 competências na base. "
                       "Os acumulados exigem cobertura consecutiva. A DTP também usa a inscrição de restos a pagar em dezembro.")
         tela.subheader("Valores do mês")
-        receita_mes, pessoal_mes = tela.columns(2)
-        receita_mes.metric("Parcela mensal da RCL", formatar_dinheiro(selecionado["rcl_mensal"]))
-        pessoal_mes.metric("Parcela mensal líquida da despesa com pessoal", formatar_dinheiro(selecionado["pessoal_liquido"]))
+        mensal = dados[["rcl_mensal", "pessoal_liquido"]].assign(relacao=relacao_mensal(dados))
+        for coluna, (campo, titulo, formato) in zip(tela.columns(3), [
+            ("rcl_mensal", "RCL do mês", moeda), ("pessoal_liquido", "DLP do mês", moeda),
+            ("relacao", "Relação mensal DLP / RCL", percentual),
+        ]):
+            valor = mensal.at[competencia, campo]
+            coluna.metric(titulo, formato(valor), border=True)
+            for rotulo, anterior in [("Mês anterior", competencia - 1), ("Mesmo mês do ano anterior", competencia - 12)]:
+                if anterior in mensal.index and pd.notna(valor) and pd.notna(mensal.at[anterior, campo]):
+                    diferenca = valor - mensal.at[anterior, campo]
+                    mostrar = f"{diferenca:+.2f} p.p.".replace(".", ",") if campo == "relacao" else moeda(diferenca)
+                    coluna.caption(f"{rotulo}: {mostrar}")
+        tela.caption("A relação mensal tem finalidade descritiva. O limite fiscal usa o comprometimento acumulado em 12 meses.")
         if selecionado[["rcl", "dtp"]].isna().any():
             publicados = referencias.loc[
                 referencias["municipio"].eq(municipio) & referencias["competencia"].eq(str(competencia))
@@ -442,18 +523,9 @@ def exibir_painel():
                     Indicador=publicados["indicador"].map(ROTULOS),
                     Valor=publicados["valor"].map(formatar_dinheiro),
                 )[["Indicador", "Valor", "origem"]].rename(columns={"origem": "Fonte"}), hide_index=True)
-    with evolucao:
-        tipo_serie = tela.radio("Período dos valores", ["Mensal", "Acumulado de 12 meses", "Percentual"], horizontal=True)
-        colunas = {"Mensal": ["rcl_mensal", "pessoal_liquido"], "Acumulado de 12 meses": ["rcl", "dtp"],
-                   "Percentual": ["percentual"]}[tipo_serie]
-        grafico = dados[colunas].rename(columns=NOMES_GRAFICO)
-        grafico.index = grafico.index.to_timestamp()
-        if grafico.notna().any().any():
-            desenhar_grafico(grafico, tipo_serie == "Percentual", competencia, LEGENDAS_GRAFICO)
-            tela.caption(f"A linha tracejada marca {competencia:%m/%Y}. Passe sobre um ponto para ver o valor exato.")
-        else:
-            tela.info("Ainda não há dados suficientes para essa série.")
-    with composicao:
+    if pagina == "Evolução histórica":
+        exibir_evolucao(dados, competencia)
+    if pagina == "Composição":
         tela.subheader("Composição no mês selecionado")
         campos = ["receitas_correntes", "deducoes_receita", "rcl_mensal",
                   "pessoal_bruto", "terceirizacao", "deducoes_pessoal", "indenizacoes",
@@ -465,10 +537,11 @@ def exibir_painel():
             "A apuração usa os movimentos de crédito e débito e os filtros de conta, natureza, poder e fonte. "
             "Os restos a pagar consideram os cancelamentos vinculados à inscrição de dezembro na MSC."
         )
+    if pagina in ("Composição", "Exportação de dados"):
         exportacao = dados.reset_index().rename(columns=ROTULOS).to_csv(index=False, sep=";", decimal=",")
         tela.download_button("Baixar dados da apuração", exportacao.encode("utf-8-sig"),
                              file_name=f"apuracao_{municipio}.csv", mime="text/csv")
-    with conciliacao:
+    if pagina == "Conciliação":
         tela.subheader("Comparação com o RREO e o RGF publicados")
         comparacao = comparar_publicados(dados, municipio, competencia, referencias)
         if comparacao.empty:

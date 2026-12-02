@@ -1,4 +1,5 @@
 import csv
+from contextvars import ContextVar
 from decimal import Decimal
 from io import StringIO
 from time import monotonic, sleep
@@ -14,6 +15,7 @@ ENDERECO = "https://apidatalake.tesouro.gov.br/ords/cdwhprd/siconfi/tt/"
 INTERVALO_CONSULTAS = 1.0
 _proxima_consulta = 0.0
 _controle_consultas = Lock()
+CANCELAMENTO = ContextVar("cancelamento_siconfi", default=None)
 PILOTO = {"4312476": "Morro Reuter (RS)", "4314423": "Picada Café (RS)"}
 CONSULTAS = (
     ("msc_orcamentaria", 6, "period_change", ("6212", "6213", "6221303", "6221304", "6221307", "6319")),
@@ -35,7 +37,18 @@ CONTAS_RGF = {
 }
 
 
+class ColetaCancelada(Exception):
+    """Sinaliza o encerramento solicitado pelo usuário."""
+
+
+def verificar_cancelamento():
+    evento = CANCELAMENTO.get()
+    if evento is not None and evento.is_set():
+        raise ColetaCancelada
+
+
 def solicitar_pagina(sessao, rota, parametros):
+    verificar_cancelamento()
     with _controle_consultas:
         return _solicitar_pagina(sessao, rota, parametros)
 
@@ -43,9 +56,15 @@ def solicitar_pagina(sessao, rota, parametros):
 def _solicitar_pagina(sessao, rota, parametros):
     global _proxima_consulta
     for tentativa in range(5):
+        verificar_cancelamento()
         espera = _proxima_consulta - monotonic()
         if espera > 0:
-            sleep(espera)
+            evento = CANCELAMENTO.get()
+            if evento is None:
+                sleep(espera)
+            else:
+                evento.wait(espera)
+                verificar_cancelamento()
         _proxima_consulta = monotonic() + INTERVALO_CONSULTAS
         resposta = sessao.get(ENDERECO + rota, params=parametros, timeout=(10, 45))
         if resposta.status_code != 429:

@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "painel-fiscal-siconfi"
 version = "2.0.0"
 requires-python = ">=3.11"
-dependencies = ["altair>=5.4,<7", "kedro>=1.4,<2", "openpyxl>=3.1.5,<4", "pandas>=2.2,<4", "requests>=2.32.4,<3", "streamlit>=1.56,<2", "urllib3>=2,<3"]
+dependencies = ["altair>=5.4,<7", "kedro>=1.4,<2", "openpyxl>=3.1.5,<4", "pandas>=2.2,<4", "plotly>=6,<7", "requests>=2.32.4,<3", "streamlit>=1.56,<2", "urllib3>=2,<3"]
 
 [tool.kedro]
 package_name = "painel_fiscal_siconfi"
